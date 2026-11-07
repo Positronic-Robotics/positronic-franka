@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.4] - 2026-12-01
+
+### Changed
+- **Behaviour.** `inverse_kinematics_with_limits` keeps joint 4 at or below -0.7 rad (`IK_JOINT_UPPER_LIMITS` in `pose_ik.hpp`). The FR3 allows -0.1518 rad. After a far reach, the elbow was straight, at its limit. A later command to a lower pose then pushed joint 4 into the limit again, and the arm stopped 0.2 to 0.4 m from the command. The arm could reach that pose only with the elbow bent by about 2.4 rad, and the IK did not find that answer. Now the IK finds it: along a 30-call path from a straight elbow to a bent-elbow target, 48 of 60 random cases reach the target, and 9 of 60 before. The bound costs 0.5 cm of reach at full stretch (0.858 m to 0.853 m from the joint 2 origin to the flange origin).
+- A measured joint 4 above -0.7 rad moves back towards the bound by up to the step bound per command.
+
 ## [0.12.3] - 2026-11-20
 
 ### Added
