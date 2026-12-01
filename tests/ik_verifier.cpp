@@ -17,16 +17,6 @@ namespace {
 
 using positronic_franka::Vector7d;
 
-Vector7d clamp_to_limits(const Vector7d& q) {
-  Vector7d clamped = q;
-  for (int i = 0; i < 7; ++i) {
-    clamped(i) = std::min(positronic_franka::FR3_JOINT_UPPER_LIMITS[static_cast<size_t>(i)],
-                          std::max(positronic_franka::FR3_JOINT_LOWER_LIMITS[static_cast<size_t>(i)],
-                                   q(i)));
-  }
-  return clamped;
-}
-
 double quaternion_distance_deg(const Eigen::Quaterniond& a, const Eigen::Quaterniond& b) {
   Eigen::Quaterniond rel = a.conjugate() * b;
   rel.normalize();
@@ -165,7 +155,7 @@ int main(int argc, char** argv) {
     for (int j = 0; j < 7; ++j) {
       q_sample(j) += noise(rng);
     }
-    q_sample = clamp_to_limits(q_sample);
+    q_sample = positronic_franka::clamp_to_ik_limits(q_sample);
     targets.push_back(q_sample);
   }
 
