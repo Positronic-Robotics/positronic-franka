@@ -28,6 +28,15 @@ constexpr std::array<double, 7> FR3_JOINT_UPPER_LIMITS = {
 constexpr std::array<double, 7> IK_JOINT_UPPER_LIMITS = {
     2.7437, 1.7837, 2.9007, -0.7, 2.8065, 4.5169, 3.0159};
 
+// q with each joint moved into the joint box of the live IK: FR3_JOINT_LOWER_LIMITS to IK_JOINT_UPPER_LIMITS.
+inline Vector7d clamp_to_ik_limits(Vector7d q) {
+  for (int i = 0; i < 7; ++i) {
+    const auto j = static_cast<size_t>(i);
+    q(i) = std::clamp(q(i), FR3_JOINT_LOWER_LIMITS[j], IK_JOINT_UPPER_LIMITS[j]);
+  }
+  return q;
+}
+
 // The IK damps the move when the smallest singular value of the tool Jacobian is below this value.
 // The rotation rows count 1 m per rad.
 constexpr double IK_DAMPING_SINGULAR_VALUE = 0.1;

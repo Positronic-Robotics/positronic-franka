@@ -23,6 +23,7 @@ using positronic_franka::closest_points_of_segments;
 using positronic_franka::flange_pose;
 using positronic_franka::fr3_clearance_rate_bounds;
 using positronic_franka::fr3_link_frames;
+using positronic_franka::clamp_to_ik_limits;
 using positronic_franka::FR3_JOINT_LOWER_LIMITS;
 using positronic_franka::FR3_JOINT_UPPER_LIMITS;
 using positronic_franka::FR3_SELF_COLLISION_PAIRS;
@@ -145,7 +146,7 @@ void a_nearby_pose_away_from_a_singularity_is_reached_within_0_1_mm_and_0_1_deg(
   }
 }
 
-// Joints at q0 plus 0.05 rad of normal noise on each, inside the FR3 limits: the targets of ik_verifier.
+// Joints at q0 plus 0.05 rad of normal noise on each, inside the IK limits: the targets of ik_verifier.
 std::vector<Vector7d> joints_near(const Vector7d& q0, unsigned int seed, int count) {
   std::mt19937 rng(seed);
   std::normal_distribution<double> noise(0.0, 0.05);
@@ -153,10 +154,9 @@ std::vector<Vector7d> joints_near(const Vector7d& q0, unsigned int seed, int cou
   for (int n = 0; n < count; ++n) {
     Vector7d q = q0;
     for (int i = 0; i < 7; ++i) {
-      q(i) = std::clamp(q(i) + noise(rng), FR3_JOINT_LOWER_LIMITS[static_cast<size_t>(i)],
-                        FR3_JOINT_UPPER_LIMITS[static_cast<size_t>(i)]);
+      q(i) += noise(rng);
     }
-    joints.push_back(q);
+    joints.push_back(clamp_to_ik_limits(q));
   }
   return joints;
 }
@@ -284,6 +284,23 @@ void a_target_with_joint_4_at_its_ik_bound_is_reached() {
     const auto [mm, deg] = miss(follow(q0, target, 30), target);
     check(mm < 0.1 && deg < 0.1, "joint 4 at " + std::to_string(j4) + ": miss " + std::to_string(mm) + " mm");
   }
+}
+
+void each_ik_verifier_target_from_a_straight_elbow_is_inside_the_joint_box_of_the_ik() {
+  for (const auto& [q0, unused_target] : straight_elbow_commands()) {
+    for (const Vector7d& q : joints_near(q0, 23, 50)) {
+      check((q.array() >= limit(FR3_JOINT_LOWER_LIMITS).array()).all() &&
+                (q.array() <= limit(IK_JOINT_UPPER_LIMITS).array()).all(),
+            "a target has joint 4 at " + std::to_string(q(3)));
+    }
+  }
+}
+
+void the_clamp_to_the_ik_limits_keeps_joints_inside_the_box() {
+  const Vector7d inside = posture();
+  check(clamp_to_ik_limits(inside) == inside, "a joint inside the box moved");
+  const Vector7d at_bounds = limit(FR3_JOINT_LOWER_LIMITS);
+  check(clamp_to_ik_limits(at_bounds) == at_bounds, "a joint at its lower limit moved");
 }
 
 void a_measured_joint_4_above_its_ik_bound_moves_back_by_up_to_the_step() {
@@ -754,6 +771,9 @@ int main() {
       {"after_a_far_reach_a_held_lower_target_is_reached_from_a_straight_elbow",
        after_a_far_reach_a_held_lower_target_is_reached_from_a_straight_elbow},
       {"a_target_with_joint_4_at_its_ik_bound_is_reached", a_target_with_joint_4_at_its_ik_bound_is_reached},
+      {"each_ik_verifier_target_from_a_straight_elbow_is_inside_the_joint_box_of_the_ik",
+       each_ik_verifier_target_from_a_straight_elbow_is_inside_the_joint_box_of_the_ik},
+      {"the_clamp_to_the_ik_limits_keeps_joints_inside_the_box", the_clamp_to_the_ik_limits_keeps_joints_inside_the_box},
       {"a_measured_joint_4_above_its_ik_bound_moves_back_by_up_to_the_step",
        a_measured_joint_4_above_its_ik_bound_moves_back_by_up_to_the_step},
       {"from_a_straight_elbow_most_bent_elbow_targets_are_reached_along_a_path",
