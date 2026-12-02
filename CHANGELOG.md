@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.6] - 2026-12-02
+
 ### Changed
 - **Behaviour.** A brake of the position loop keeps each joint inside the FR3 limits. A brake stops all joints together. When that takes a joint past its limit, each joint stops as soon as it can instead. This holds with no bounds too: such a brake used to end in the robot's joint limit reflex. A brake that stays inside the limits is the same as before. `TrajectoryGenerator` takes the joint range as an optional argument.
 - A self pair of the gripper and an arm link (`SelfPair.gripper`, from a model loaded with gripper self pairs) keeps the gripper clearance of the core (`GuardParams.gripper_clearance`, 0.01 m) in the position-loop plan check and in the torque-loop check of a move. `inverse_kinematics_with_limits` pushes such a pair apart 1 cm above that clearance, where it pushed every pair below 0.10 m. A model with no gripper pair gives the same answers as before.
