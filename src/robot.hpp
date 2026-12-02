@@ -591,7 +591,7 @@ private:
   void run_joint_position_control_(InternalImpedance) {
     std::string thread_error;
     try {
-      TrajectoryGenerator traj(relative_dynamics_factor_);
+      TrajectoryGenerator traj(relative_dynamics_factor_, JointRange{FR3_JOINT_LOWER_LIMITS, FR3_JOINT_UPPER_LIMITS});
 
       robot_->control(
         [&, this,
