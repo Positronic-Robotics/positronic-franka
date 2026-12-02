@@ -20,11 +20,6 @@ namespace positronic_franka {
 using Vector6d = Eigen::Matrix<double, 6, 1>;
 using SpatialJacobian = Eigen::Matrix<double, 6, 7>;
 
-// FR3 joint position limits (rad), as in the FR3 URDF that the robot reports.
-constexpr std::array<double, 7> FR3_JOINT_LOWER_LIMITS = {
-    -2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159};
-constexpr std::array<double, 7> FR3_JOINT_UPPER_LIMITS = {
-    2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159};
 // The live IK keeps joint 4 at or below -0.7 rad. From a straighter elbow, the IK pushes joint 4 into its
 // limit and cannot fold the arm back to a lower target. The bound costs 0.5 cm of reach.
 constexpr std::array<double, 7> IK_JOINT_UPPER_LIMITS = {

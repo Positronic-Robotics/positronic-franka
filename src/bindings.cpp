@@ -32,7 +32,8 @@ sk::ArmModel arm_model_from(const py::handle& model) {
   for (const py::handle link : chain.attr("links"))
     links.push_back({link.attr("name").cast<std::string>(), link.attr("parent").cast<int>(),
                      pose(link.attr("origin")), link.attr("joint").cast<int>(),
-                     link.attr("axis").cast<Eigen::Vector3d>()});
+                     link.attr("axis").cast<Eigen::Vector3d>(), link.attr("lower").cast<double>(),
+                     link.attr("upper").cast<double>()});
   sk::ArmModel out;
   out.chain = sk::Chain(std::move(links));
   for (const py::handle body : model.attr("bodies")) {
@@ -43,9 +44,15 @@ sk::ArmModel arm_model_from(const py::handle& model) {
   }
   const py::object self = model.attr("self_collision");
   for (const py::handle c : self.attr("capsules")) out.self.capsules.push_back(capsule(c));
-  for (const py::handle pair : self.attr("pairs"))
+  for (const py::handle pair : self.attr("pairs")) {
+    const std::string parallel = py::str(pair.attr("parallel").attr("name"));
+    if (parallel != "ANGLE" && parallel != "FRANKA_32")
+      throw std::invalid_argument("a self pair parallel test must be ANGLE or FRANKA_32");
     out.self.pairs.push_back({pair.attr("name").cast<std::string>(), pair.attr("a").cast<std::vector<int>>(),
-                              pair.attr("b").cast<std::vector<int>>()});
+                              pair.attr("b").cast<std::vector<int>>(),
+                              parallel == "ANGLE" ? sk::ParallelTest::kAngle : sk::ParallelTest::kFranka32,
+                              pair.attr("gripper").cast<bool>()});
+  }
   out.self.clearance = self.attr("clearance").cast<double>();
   out.base_pose = pose(model.attr("base_pose"));
   out.validate();

@@ -14,7 +14,8 @@
 
 ### Changed
 - The build fetches the [shared kinematics core](https://github.com/Positronic-Robotics/shared-kinematics) at the commit in `shared_kinematics.ref`. `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` builds against a local checkout.
-- `inverse_kinematics_with_limits` and `stop_before_self_collision` run on the core. With no bounds, their answers are those of the previous release within 1e-7 rad: the core takes the link frames from the URDF joint origins.
+- `inverse_kinematics_with_limits` and `stop_before_self_collision` run on the core. The self pairs test parallel axes as `self_collision.hpp` does. With no bounds, their answers are those of the previous release within 2e-7 rad: the core takes the link frames from the URDF joint origins, so a clearance can differ by about 1e-16 m.
+- With bounds, a slide along a side keeps each joint inside the FR3 limits, and the slide of `inverse_kinematics_with_limits` keeps joint 4 at or below its IK bound of -0.7 rad. `Robot(arm_model=...)` takes the joint limits, and the parallel test and the gripper mark of each self pair, from the model.
 
 ### Unchanged
 - With no `workspace_bounds` and no `clip_joint_targets_self_collision`, the defaults, every move goes to its target as before, and `tests/test_robot_control_link.cpp` checks it.

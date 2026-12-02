@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "arm_guards.hpp"
+#include "pose_ik.hpp"
 #include "workspace_bounds.hpp"
 
 namespace {
@@ -176,6 +177,37 @@ void bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs()
         "the clip does not check the self pairs and the box");
 }
 
+void the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own() {
+  const WorkspaceBounds bounds(desk_and_front());
+  const auto guards = positronic_franka::make_arm_guards(fr3_with_a_gripper_body(), bounds, true);
+  for (int i = 0; i < 7; ++i) {
+    const auto j = static_cast<std::size_t>(i);
+    for (const auto* guard : {guards.box.get(), guards.target.get()})
+      check(guard->model().chain.lower_limits()(i) == positronic_franka::FR3_JOINT_LOWER_LIMITS[j] &&
+                guard->model().chain.upper_limits()(i) == positronic_franka::FR3_JOINT_UPPER_LIMITS[j],
+            "a joint target guard does not keep the FR3 limits of joint " + std::to_string(i + 1));
+    check(guards.ik->model().chain.lower_limits()(i) == positronic_franka::FR3_JOINT_LOWER_LIMITS[j] &&
+              guards.ik->model().chain.upper_limits()(i) == positronic_franka::IK_JOINT_UPPER_LIMITS[j],
+          "the IK guard does not keep the IK limits of joint " + std::to_string(i + 1));
+  }
+}
+
+// A move into the desk whose slide along the desk takes joint 4 above its IK bound in the FR3 limits.
+void a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound() {
+  const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.02, 0.006, -0.005}});
+  const auto guards = positronic_franka::make_arm_guards(fr3_with_a_gripper_body(), bounds, false);
+  Eigen::VectorXd from(7), to(7);
+  from << -0.787275, -1.569550, 1.997507, -0.848704, -0.444742, 2.709910, -1.277006;
+  to << 0.266556, -1.783700, 2.504241, -0.700000, -0.734982, 3.327435, -1.862789;
+  const shared_kinematics::ClipResult target = guards.box->clip(from, to);
+  check(target.slid && target.q(3) > positronic_franka::IK_JOINT_UPPER_LIMITS[3] + 0.05,
+        "in the FR3 limits the slide does not take joint 4 above its IK bound");
+  const shared_kinematics::ClipResult ik = guards.ik->clip(from, to);
+  check(ik.slid && !ik.bound_sides.empty(), "the IK move does not slide along the desk");
+  check(ik.q(3) <= positronic_franka::IK_JOINT_UPPER_LIMITS[3],
+        "the IK slide takes joint 4 to " + std::to_string(ik.q(3)) + " rad");
+}
+
 void bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused() {
   const WorkspaceBounds bounds(desk_and_front());
   check(refused([&] { positronic_franka::make_arm_guards(positronic_franka::fr3_arm_model(), bounds, false); }),
@@ -204,6 +236,10 @@ int main() {
        the_self_collision_clip_checks_joint_targets_against_the_self_pairs},
       {"bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs",
        bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs},
+      {"the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own",
+       the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own},
+      {"a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound",
+       a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound},
       {"bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused",
        bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused},
   };
