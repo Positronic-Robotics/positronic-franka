@@ -68,11 +68,14 @@ class PlanCheck {
     return check_next_brake_(guard, traj);
   }
 
-  // Whether a brake from where the plan is now stays above each floor.
-  bool brake_now_stays_inside(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) const {
+  // Whether the loop brakes at `pass`. On a brake from a later point, it keeps the plan only when a brake now passes a
+  // floor too. A brake now that the planner refuses brakes, so the loop stops with an error.
+  template <typename Trajectory>
+  bool brakes_at(const PlanPass& pass, const shared_kinematics::Guard& guard, const Trajectory& traj) const {
+    if (!pass.on_a_brake) return true;
     const std::optional<std::vector<std::array<double, 7>>> poses =
         traj.brake_poses_at(traj.elapsed(), PLAN_CHECK_SPACING_S);
-    return poses && !floor_passed_on_(guard, *poses);
+    return !poses || !floor_passed_on_(guard, *poses);
   }
 
  private:

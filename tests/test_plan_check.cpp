@@ -366,8 +366,8 @@ void a_brake_from_a_later_point_that_rests_past_a_side_is_found() {
   check(pass && pass->side == "w" && pass->on_a_brake, "the rest of the brake past the wall is not found");
   positronic_franka::PlanCheck plan_check;
   check(!plan_check.start(box, traj), "the first points of the plan or their brakes pass the wall");
-  check(plan_check.brake_now_stays_inside(box, traj), "a brake from where the plan is now passes the wall");
-  check(!plan_check.brake_now_stays_inside(near_wall_at(d - 0.03), traj),
+  check(plan_check.brakes_at(*pass, box, traj), "a brake from where the plan is now passes the wall");
+  check(!plan_check.brakes_at(*pass, near_wall_at(d - 0.03), traj),
         "a brake from where the plan is now stays inside a wall 3 cm nearer");
 }
 
@@ -427,7 +427,8 @@ void a_brake_that_passes_a_side_on_its_way_to_rest_is_found() {
   positronic_franka::PlanCheck plan_check;
   plan_check.start(box, traj);
   check(least_to_floor(box, brake->back()) >= 0.0, "the brake comes to rest past the wall");
-  check(!plan_check.brake_now_stays_inside(box, traj), "the brake that passes the wall on its way is let through");
+  check(!plan_check.brakes_at(positronic_franka::PlanPass{"w", true}, box, traj),
+        "the brake that passes the wall on its way is let through");
 }
 
 // Near a side the plan plays at a velocity scale that steps in halves, down to LEAST_VELOCITY_SCALE, so that no part
@@ -478,6 +479,22 @@ struct RefusesBrakes {
   bool brake_to_rest() { return false; }
 };
 
+// A plan whose brake from where it is now the planner refuses.
+struct RefusesABrakeNow {
+  double elapsed() const { return 0.0; }
+  std::optional<std::vector<std::array<double, 7>>> brake_poses_at(double, double) const { return std::nullopt; }
+};
+
+// A refused brake now is no stop that passes a floor, so the loop brakes, and brake_before raises.
+void a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now() {
+  const sk::Guard box = box_guard(a_front_wall(1.0));
+  const positronic_franka::PlanCheck plan_check;
+  check(plan_check.brakes_at(positronic_franka::PlanPass{"front", true}, box, RefusesABrakeNow{}),
+        "a later brake past a side with a refused brake now keeps the plan");
+  check(plan_check.brakes_at(positronic_franka::PlanPass{"front", false}, box, RefusesABrakeNow{}),
+        "a point of the plan past a side keeps the plan");
+}
+
 void a_refused_brake_before_a_side_raises() {
   RefusesBrakes traj;
   try {
@@ -519,6 +536,8 @@ int main() {
       {"near_a_side_the_velocity_scale_steps_in_halves_and_the_plan_ends_at_its_target",
        near_a_side_the_velocity_scale_steps_in_halves_and_the_plan_ends_at_its_target},
       {"far_from_the_sides_the_velocity_scale_stays_1", far_from_the_sides_the_velocity_scale_stays_1},
+      {"a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now",
+       a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now},
       {"a_refused_brake_before_a_side_raises", a_refused_brake_before_a_side_raises},
       {"the_check_of_a_move_into_the_arm_ends_it_before_the_clearance",
        the_check_of_a_move_into_the_arm_ends_it_before_the_clearance},

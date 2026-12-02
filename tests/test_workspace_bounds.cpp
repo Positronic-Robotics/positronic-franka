@@ -192,6 +192,18 @@ void the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own(
   }
 }
 
+void with_bounds_a_joint_target_past_an_fr3_limit_stops_at_the_limit() {
+  const auto guards = positronic_franka::make_arm_guards(fr3_with_a_gripper_body(), WorkspaceBounds(desk_and_front()),
+                                                         false);
+  Eigen::VectorXd from(7);
+  from << 0.0, -0.3, 0.0, -2.2, 0.0, 2.0, 0.8;
+  Eigen::VectorXd to = from;
+  to(0) = positronic_franka::FR3_JOINT_UPPER_LIMITS[0] + 0.2;
+  const shared_kinematics::ClipResult clip = guards.target->clip(from, to);
+  check(clip.q(0) == positronic_franka::FR3_JOINT_UPPER_LIMITS[0] && clip.joint_limit == std::vector<int>{0},
+        "a joint target past the FR3 limit of joint 1 goes to " + std::to_string(clip.q(0)) + " rad");
+}
+
 // A move into the desk whose slide along the desk takes joint 4 above its IK bound in the FR3 limits.
 void a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound() {
   const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.02, 0.006, -0.005}});
@@ -238,6 +250,8 @@ int main() {
        bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs},
       {"the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own",
        the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own},
+      {"with_bounds_a_joint_target_past_an_fr3_limit_stops_at_the_limit",
+       with_bounds_a_joint_target_past_an_fr3_limit_stops_at_the_limit},
       {"a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound",
        a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound},
       {"bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused",
