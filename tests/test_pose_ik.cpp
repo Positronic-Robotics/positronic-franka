@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "fr3_with_gripper.hpp"
 #include "pose_ik.hpp"
 
 namespace {
@@ -761,6 +762,18 @@ void a_static_command_at_the_push_clearance_does_not_alternate_between_two_postu
   check((answers.back() - answers[answers.size() - 2]).cwiseAbs().maxCoeff() < 1e-3, "the answers do not settle");
 }
 
+// At fr3_gripper_near_link1() the gripper is 3.6 cm from link 1, inside the arm push band but 2.6 cm above the gripper
+// clearance. A command to the flange pose there gets the answer of the IK with no gripper pair: no pair is pushed.
+void a_gripper_pair_above_its_push_band_is_not_pushed() {
+  const shared_kinematics::Guard guard(fr3_with_gripper_self_pairs(), {}, positronic_franka::fr3_guard_params());
+  const Vector7d q0 = fr3_gripper_near_link1();
+  const Vector7d target = pose_wxyz(fr3_flange(q0).pose);
+  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP, guard);
+  const Vector7d arm_only = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP);
+  check((q - arm_only).cwiseAbs().maxCoeff() < 1e-12,
+        "the gripper pairs move a joint " + std::to_string((q - arm_only).cwiseAbs().maxCoeff()) + " rad");
+}
+
 }  // namespace
 
 int main() {
@@ -827,6 +840,7 @@ int main() {
        from_starts_around_the_folded_elbow_the_arm_moves_out_and_reaches_down_to_the_target},
       {"a_static_command_at_the_push_clearance_does_not_alternate_between_two_postures",
        a_static_command_at_the_push_clearance_does_not_alternate_between_two_postures},
+      {"a_gripper_pair_above_its_push_band_is_not_pushed", a_gripper_pair_above_its_push_band_is_not_pushed},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

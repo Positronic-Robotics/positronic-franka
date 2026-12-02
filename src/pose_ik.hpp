@@ -240,6 +240,13 @@ Vector7d solve_damped_pose_ik(const Kinematics& kinematics, const Eigen::Ref<con
   return q;
 }
 
+// The IK pushes self pair `k` of `guard` apart below this clearance: IK_SELF_COLLISION_PUSH_CLEARANCE for an arm pair,
+// and the same 1 cm above its floor for a gripper pair.
+inline double self_pair_push_clearance(const sk::Guard& guard, std::size_t k) {
+  if (!guard.model().self.pairs[k].gripper) return IK_SELF_COLLISION_PUSH_CLEARANCE;
+  return self_pair_clearance(guard, k) + (IK_SELF_COLLISION_PUSH_CLEARANCE - IK_SELF_COLLISION_CLEARANCE);
+}
+
 // The point of the move from `from` to `to` farthest along it whose path keeps each checked pair at its floor:
 // IK_SELF_COLLISION_CLEARANCE, or its own clearance at `from` when that is less.
 // Between two checked points a pair's clearance falls at most IK_SELF_COLLISION_PATH_TOLERANCE below its floor.
@@ -313,9 +320,10 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
   const auto pushes_at = [&](const Vector7d& q) {
     const sk::Distances rows = guard.distances(q);
     std::vector<Push> pushes;
-    for (const sk::PairDistance& pair : rows.pairs)
-      if (pair.clearance < IK_SELF_COLLISION_PUSH_CLEARANCE)
-        pushes.push_back({pair.clearance - IK_SELF_COLLISION_PUSH_CLEARANCE, pair.gradient});
+    for (std::size_t k = 0; k < rows.pairs.size(); ++k) {
+      const double push = self_pair_push_clearance(guard, k);
+      if (rows.pairs[k].clearance < push) pushes.push_back({rows.pairs[k].clearance - push, rows.pairs[k].gradient});
+    }
     for (const sk::PlaneDistance& plane : rows.planes)
       if (plane.distance < plane.floor + IK_PLANE_PUSH_BAND)
         pushes.push_back({plane.distance - plane.floor - IK_PLANE_PUSH_BAND, plane.gradient});

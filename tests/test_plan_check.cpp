@@ -479,6 +479,27 @@ struct RefusesBrakes {
   bool brake_to_rest() { return false; }
 };
 
+// A plan and a line from the arm's home pose to the fold of fr3_gripper_near_link1() keep every gripper pair above the
+// gripper clearance and every arm pair above the arm clearance, so neither check stops it.
+void a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes() {
+  const sk::Guard guard(fr3_with_gripper_self_pairs(), {}, positronic_franka::fr3_guard_params());
+  Vector7d home;
+  home << 0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785;
+  const Vector7d fold = fr3_gripper_near_link1();
+  TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  traj.set_phase_synchronization(true);
+  traj.start_at_rest({home(0), home(1), home(2), home(3), home(4), home(5), home(6)});
+  traj.step(0.0);
+  check(traj.set_target(fold), "the plan is refused");
+  const std::optional<positronic_franka::PlanPass> pass = first_pass(guard, traj);
+  check(!pass, "the plan check stops the move at " + (pass ? pass->side : std::string()));
+  positronic_franka::LineCheck line;
+  line.start(guard, home, fold);
+  bool found = false;
+  while (!found && line.pending()) found = line.step(guard, positronic_franka::PLAN_CHECK_SAMPLES);
+  check(!found, "the line check stops the move");
+}
+
 // A plan whose brake from where it is now the planner refuses.
 struct RefusesABrakeNow {
   double elapsed() const { return 0.0; }
@@ -538,6 +559,8 @@ int main() {
       {"far_from_the_sides_the_velocity_scale_stays_1", far_from_the_sides_the_velocity_scale_stays_1},
       {"a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now",
        a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now},
+      {"a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes",
+       a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes},
       {"a_refused_brake_before_a_side_raises", a_refused_brake_before_a_side_raises},
       {"the_check_of_a_move_into_the_arm_ends_it_before_the_clearance",
        the_check_of_a_move_into_the_arm_ends_it_before_the_clearance},
