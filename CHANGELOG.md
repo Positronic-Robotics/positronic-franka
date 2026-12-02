@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour.** A brake of the position loop keeps each joint inside the FR3 limits. A brake stops all joints together. When that takes a joint past its limit, each joint stops as soon as it can instead. This holds with no bounds too: such a brake used to end in the robot's joint limit reflex. A brake that stays inside the limits is the same as before. `TrajectoryGenerator` takes the joint range as an optional argument.
+
 ## [0.12.5] - 2026-12-02
 
 ### Added
@@ -19,7 +22,6 @@
 - `inverse_kinematics_with_limits` and `stop_before_self_collision` run on the core. The self pairs test parallel axes as `self_collision.hpp` does. With no bounds, their answers are those of the previous release within 2e-7 rad: the core takes the link frames from the URDF joint origins, so a clearance can differ by about 1e-16 m.
 - With bounds or the self-collision clip, `set_target_joints` keeps each joint target inside the FR3 limits, or at the reference when the reference is past a limit. Such a move ends `BOUNDED`. With neither, a joint target goes to the robot as before.
 - With bounds, a slide along a side keeps each joint inside the FR3 limits, and the slide of `inverse_kinematics_with_limits` keeps joint 4 at or below its IK bound of -0.7 rad. `Robot(arm_model=...)` takes the joint limits, and the parallel test and the gripper mark of each self pair, from the model.
-- **Behaviour.** A brake of the position loop keeps each joint inside the FR3 limits. A brake stops all joints together. When that takes a joint past its limit, each joint stops as soon as it can instead. This holds with no bounds too: such a brake used to end in the robot's joint limit reflex. A brake that stays inside the limits is the same as before. `TrajectoryGenerator` takes the joint range as an optional argument.
 
 ### Unchanged
 - With no `workspace_bounds` and no `clip_joint_targets_self_collision`, the defaults, every move goes to its target as before, and `tests/test_robot_control_link.cpp` checks it.
