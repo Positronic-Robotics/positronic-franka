@@ -23,6 +23,7 @@ using positronic_franka::closest_points_of_segments;
 using positronic_franka::flange_pose;
 using positronic_franka::fr3_clearance_rate_bounds;
 using positronic_franka::fr3_link_frames;
+using positronic_franka::fr3_self_guard;
 using positronic_franka::clamp_to_ik_limits;
 using positronic_franka::FR3_JOINT_LOWER_LIMITS;
 using positronic_franka::FR3_JOINT_UPPER_LIMITS;
@@ -525,6 +526,18 @@ void the_clearance_gradient_is_the_derivative_of_the_clearance() {
   }
 }
 
+// At joints where two checked links are nearly parallel, the core tests parallel axes as self_collision.hpp does.
+void the_core_clearances_of_nearly_parallel_links_equal_those_of_self_collision_hpp() {
+  Vector7d q;
+  q << 1.19661823, 0.94124111, 0.37852392, -2.79532372, 0.53269886, 0.62879133, -2.68434704;
+  const auto ours = self_collision_clearances(q);
+  const auto core = fr3_self_guard().distances(q).pairs;
+  check(core.size() == ours.size(), "the core checks other pairs");
+  for (std::size_t k = 0; k < ours.size(); ++k)
+    check(std::abs(core[k].clearance - ours[k].clearance) < 1e-12,
+          "the core clearance of pair " + core[k].pair + " differs by more than 1e-12 m");
+}
+
 // At random joints over the FR3 range, no joint changes the clearance of a checked pair faster than its bound.
 void no_joint_changes_a_clearance_faster_than_its_rate_bound() {
   std::mt19937 rng(13);
@@ -795,6 +808,8 @@ int main() {
        the_closest_points_of_two_segments_are_on_their_common_normal_or_at_an_end},
       {"the_clearance_gradient_is_the_derivative_of_the_clearance",
        the_clearance_gradient_is_the_derivative_of_the_clearance},
+      {"the_core_clearances_of_nearly_parallel_links_equal_those_of_self_collision_hpp",
+       the_core_clearances_of_nearly_parallel_links_equal_those_of_self_collision_hpp},
       {"no_joint_changes_a_clearance_faster_than_its_rate_bound", no_joint_changes_a_clearance_faster_than_its_rate_bound},
       {"a_move_that_dips_between_two_of_sixteen_points_stops_before_the_dip",
        a_move_that_dips_between_two_of_sixteen_points_stops_before_the_dip},
