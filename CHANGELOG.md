@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour.** A brake of the position loop keeps each joint inside the FR3 limits. A brake stops all joints together. When that takes a joint past its limit, each joint stops as soon as it can instead. This holds with no bounds too: such a brake used to end in the robot's joint limit reflex. A brake that stays inside the limits is the same as before. `TrajectoryGenerator` takes the joint range as an optional argument.
+
 ## [0.12.5] - 2026-12-02
 
 ### Added

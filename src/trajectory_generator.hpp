@@ -19,13 +19,20 @@ constexpr std::array<double, 7> PANDA_BASE_VELOCITY_LIMITS = {2.62, 2.62, 2.62, 
 constexpr std::array<double, 7> PANDA_BASE_ACCELERATION_LIMITS = {10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0};
 constexpr std::array<double, 7> PANDA_BASE_JERK_LIMITS = {5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0};
 
+// The joint position range that a brake keeps to, rad.
+struct JointRange {
+  std::array<double, 7> lower;
+  std::array<double, 7> upper;
+};
+
 // Ruckig trajectory generator, evaluated at libfranka's measured period: fixed 1 ms steps produce
 // velocity and acceleration discontinuities under non-RT scheduling.
 class TrajectoryGenerator {
  public:
   static constexpr double NOMINAL_DT = 1.0 / 1000.0;
 
-  explicit TrajectoryGenerator(double dynamics_factor) {
+  explicit TrajectoryGenerator(double dynamics_factor, std::optional<JointRange> brake_range = std::nullopt)
+      : brake_range_(brake_range) {
     input_.synchronization = ruckig::Synchronization::Time;
     input_.target_velocity.fill(0.0);
     input_.target_acceleration.fill(0.0);
@@ -68,7 +75,12 @@ class TrajectoryGenerator {
   // Returns whether the brake was planned.
   bool brake_to_rest() {
     input_.control_interface = ruckig::ControlInterface::Velocity;
-    if (!replan_()) return false;
+    ruckig::Trajectory<7> brake;
+    if (!plan_brake_(input_, brake)) {
+      std::cerr << "Ruckig brake planning failed" << std::endl;
+      return false;
+    }
+    play_(brake);
     playing_plan_target_.reset();
     return true;
   }
@@ -141,12 +153,10 @@ class TrajectoryGenerator {
   std::optional<std::vector<std::array<double, 7>>> brake_poses_at(double t, double spacing) const {
     if (!planned_) return std::vector<std::array<double, 7>>{input_.current_position};
     ruckig::InputParameter<7> brake_input = input_;
-    brake_input.control_interface = ruckig::ControlInterface::Velocity;
     trajectory_.at_time(std::clamp(t, 0.0, duration_), brake_input.current_position, brake_input.current_velocity,
                         brake_input.current_acceleration);
-    ruckig::Ruckig<7> otg{NOMINAL_DT};
     ruckig::Trajectory<7> brake;
-    if (otg.calculate(brake_input, brake) < 0) return std::nullopt;
+    if (!plan_brake_(brake_input, brake)) return std::nullopt;
     std::vector<std::array<double, 7>> poses;
     std::array<double, 7> pos, vel, acc;
     for (double s = spacing; s < brake.get_duration(); s += spacing) {
@@ -170,6 +180,49 @@ class TrajectoryGenerator {
     for (size_t i = 0; i < 7; ++i) input_.max_velocity[i] = velocity_limit_[i] * velocity_scale_;
   }
 
+  // A brake of every joint to zero speed from the state in `from`. The joints stop together, unless that takes a
+  // joint past brake_range_: then each joint stops as soon as it can, which keeps it in the range that the plan kept.
+  bool plan_brake_(ruckig::InputParameter<7> from, ruckig::Trajectory<7>& brake) const {
+    from.control_interface = ruckig::ControlInterface::Velocity;
+    ruckig::Ruckig<7> otg{NOMINAL_DT};
+    if (otg.calculate(from, brake) < 0) return false;
+    if (!brake_range_ || !leaves_brake_range_(brake, from.current_position)) return true;
+    from.synchronization = ruckig::Synchronization::None;
+    ruckig::Trajectory<7> alone;
+    if (otg.calculate(from, alone) < 0) {
+      // A brake past a limit still stops the arm, where no brake does not.
+      std::cerr << "Ruckig per-joint brake planning failed: the brake goes past the joint range" << std::endl;
+      return true;
+    }
+    brake = alone;
+    return true;
+  }
+
+  // Whether `brake`, read every NOMINAL_DT and at its end, takes a joint past brake_range_, or farther past it than
+  // `start`. Ruckig's position extrema of a velocity brake are wrong, so the brake is read point by point.
+  bool leaves_brake_range_(const ruckig::Trajectory<7>& brake, const std::array<double, 7>& start) const {
+    constexpr double kTolerance = 1e-9;  // rad
+    std::array<double, 7> pos, vel, acc;
+    const double duration = brake.get_duration();
+    for (double t = NOMINAL_DT;; t += NOMINAL_DT) {
+      brake.at_time(std::min(t, duration), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i)
+        if (pos[i] > std::max(brake_range_->upper[i], start[i]) + kTolerance ||
+            pos[i] < std::min(brake_range_->lower[i], start[i]) - kTolerance)
+          return true;
+      if (t >= duration) return false;
+    }
+  }
+
+  void play_(const ruckig::Trajectory<7>& next) {
+    trajectory_ = next;
+    planned_ = true;
+    cumulative_time_ = 0.0;
+    duration_ = trajectory_.get_duration();
+    active_ = true;
+    ++plan_number_;
+  }
+
   bool replan_() {
     // Swap only on success: evaluating a default-constructed trajectory feeds NaN into libfranka and
     // kills the control thread. On failure the previous plan keeps playing.
@@ -179,12 +232,7 @@ class TrajectoryGenerator {
       std::cerr << "Ruckig trajectory planning failed (error " << static_cast<int>(result) << ")" << std::endl;
       return false;
     }
-    trajectory_ = next;
-    planned_ = true;
-    cumulative_time_ = 0.0;
-    duration_ = trajectory_.get_duration();
-    active_ = true;
-    ++plan_number_;
+    play_(next);
     return true;
   }
 
@@ -198,6 +246,7 @@ class TrajectoryGenerator {
   bool active_ = false;
   bool planned_ = false;
   std::uint64_t plan_number_ = 0;
+  std::optional<JointRange> brake_range_;
   std::array<double, 7> velocity_limit_{};
   double velocity_scale_ = 1.0;
 };
