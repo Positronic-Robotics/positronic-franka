@@ -79,6 +79,12 @@ inline sk::SelfCollision fr3_self_collision() {
 // The FR3 with its self-collision model and no bounded part. A box needs a model with bounded parts.
 inline sk::ArmModel fr3_arm_model() { return {fr3_chain(), {}, fr3_self_collision(), Eigen::Isometry3d::Identity()}; }
 
+// The least clearance of self pair `k` of `guard`: the gripper clearance for a pair of the gripper and an arm link, the
+// arm clearance for the others.
+inline double self_pair_clearance(const sk::Guard& guard, std::size_t k) {
+  return guard.model().self.pairs[k].gripper ? guard.params().gripper_clearance : guard.model().self.clearance;
+}
+
 // The walk of stop_before_self_collision: at most IK_SELF_COLLISION_PATH_TOLERANCE below a floor between two samples.
 inline sk::GuardParams fr3_guard_params() {
   sk::GuardParams params;

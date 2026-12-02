@@ -13,6 +13,7 @@
 
 #include <shared_kinematics/shared_kinematics.hpp>
 
+#include "fr3_arm.hpp"
 #include "impedance_law.hpp"
 #include "trajectory_generator.hpp"
 #include "workspace_bounds.hpp"
@@ -109,9 +110,8 @@ class PlanCheck {
     for (std::size_t k = 0; k < rows.planes.size(); ++k)
       if (rows.planes[k].distance < std::min(rows.planes[k].floor, start_.planes[k].distance) - tolerance)
         return rows.planes[k].side;
-    const double clearance = guard.model().self.clearance;
     for (std::size_t k = 0; k < rows.pairs.size(); ++k)
-      if (rows.pairs[k].clearance < std::min(clearance, start_.pairs[k].clearance) - tolerance)
+      if (rows.pairs[k].clearance < std::min(self_pair_clearance(guard, k), start_.pairs[k].clearance) - tolerance)
         return SELF_COLLISION_KEY;
     return std::nullopt;
   }
@@ -124,9 +124,9 @@ class PlanCheck {
         least = row.distance - row.floor;
         nearest = row.side;
       }
-    for (const shared_kinematics::PairDistance& row : rows.pairs)
-      if (row.clearance - guard.model().self.clearance < least) {
-        least = row.clearance - guard.model().self.clearance;
+    for (std::size_t k = 0; k < rows.pairs.size(); ++k)
+      if (rows.pairs[k].clearance - self_pair_clearance(guard, k) < least) {
+        least = rows.pairs[k].clearance - self_pair_clearance(guard, k);
         nearest = SELF_COLLISION_KEY;
       }
     return nearest;
@@ -167,11 +167,10 @@ class LineCheck {
   // Checks the next points of the move, up to `count`. Returns whether a point brings two links closer than the
   // clearance, or than at the start when that is less; the move then ends at the point before it.
   bool step(const shared_kinematics::Guard& guard, int count) {
-    const double clearance = guard.model().self.clearance;
     for (int i = 0; i < count && pending(); ++i) {
       const std::vector<shared_kinematics::PairDistance> pairs = guard.distances(point_(checked_ + 1)).pairs;
       for (std::size_t k = 0; k < pairs.size(); ++k)
-        if (pairs[k].clearance < std::min(clearance, start_[k].clearance)) {
+        if (pairs[k].clearance < std::min(self_pair_clearance(guard, k), start_[k].clearance)) {
           end_ = checked_;
           return true;
         }
