@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-02
+
 ### Added
 - `WorkspaceBounds` and `Side` in `workspace_bounds.hpp`: the sides of a workspace box in the rig frame, each a plane where a point `x` is inside when `n . x + d >= 0`, with a kind (`SURFACE` or `VIRTUAL`) and an allowance for the finger pads and for the rigid parts, and the pose of the arm base in the rig frame. A bad box raises `ValueError`. `hash` is 16 hex digits of a 64-bit FNV-1a over every name, kind and number, in the order of the side names.
 - `Robot(workspace_bounds=...)` and `Robot.set_workspace_bounds(bounds | None)`. A change is taken only at rest: with a move in flight or a moving arm, also an arm that a hand moves with no control loop, it raises `RuntimeError`. Bounds need `Robot(arm_model=...)`, a `shared_kinematics.ArmModel` of the FR3 with its gripper whose bounded parts the sides check. Without such a model, bounds raise `ValueError`.
