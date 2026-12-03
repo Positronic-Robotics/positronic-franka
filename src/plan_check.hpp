@@ -111,7 +111,8 @@ class PlanCheck {
       if (rows.planes[k].distance < std::min(rows.planes[k].floor, start_.planes[k].distance) - tolerance)
         return rows.planes[k].side;
     for (std::size_t k = 0; k < rows.pairs.size(); ++k)
-      if (rows.pairs[k].clearance < std::min(self_pair_clearance(guard, k), start_.pairs[k].clearance) - tolerance)
+      if (rows.pairs[k].clearance <
+          std::min(guard.self_pair_limit(static_cast<int>(k)), start_.pairs[k].clearance) - tolerance)
         return SELF_COLLISION_KEY;
     return std::nullopt;
   }
@@ -124,11 +125,13 @@ class PlanCheck {
         least = row.distance - row.floor;
         nearest = row.side;
       }
-    for (std::size_t k = 0; k < rows.pairs.size(); ++k)
-      if (rows.pairs[k].clearance - self_pair_clearance(guard, k) < least) {
-        least = rows.pairs[k].clearance - self_pair_clearance(guard, k);
+    for (std::size_t k = 0; k < rows.pairs.size(); ++k) {
+      const double margin = rows.pairs[k].clearance - guard.self_pair_limit(static_cast<int>(k));
+      if (margin < least) {
+        least = margin;
         nearest = SELF_COLLISION_KEY;
       }
+    }
     return nearest;
   }
 
@@ -170,7 +173,7 @@ class LineCheck {
     for (int i = 0; i < count && pending(); ++i) {
       const std::vector<shared_kinematics::PairDistance> pairs = guard.distances(point_(checked_ + 1)).pairs;
       for (std::size_t k = 0; k < pairs.size(); ++k)
-        if (pairs[k].clearance < std::min(self_pair_clearance(guard, k), start_[k].clearance)) {
+        if (pairs[k].clearance < std::min(guard.self_pair_limit(static_cast<int>(k)), start_[k].clearance)) {
           end_ = checked_;
           return true;
         }

@@ -244,7 +244,7 @@ Vector7d solve_damped_pose_ik(const Kinematics& kinematics, const Eigen::Ref<con
 // and the same 1 cm above its floor for a gripper pair.
 inline double self_pair_push_clearance(const sk::Guard& guard, std::size_t k) {
   if (!guard.model().self.pairs[k].gripper) return IK_SELF_COLLISION_PUSH_CLEARANCE;
-  return self_pair_clearance(guard, k) + (IK_SELF_COLLISION_PUSH_CLEARANCE - IK_SELF_COLLISION_CLEARANCE);
+  return guard.self_pair_limit(static_cast<int>(k)) + (IK_SELF_COLLISION_PUSH_CLEARANCE - IK_SELF_COLLISION_CLEARANCE);
 }
 
 // The point of the move from `from` to `to` farthest along it whose path keeps each checked pair at its floor:

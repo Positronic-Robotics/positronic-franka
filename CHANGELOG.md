@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- The build needs a shared kinematics core with `Guard::self_pair_limit`, and `shared_kinematics.ref` names such a commit. A local checkout in `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` needs that function too. The answers are the same as before.
+
 ## [0.12.6] - 2026-12-02
 
 ### Changed
