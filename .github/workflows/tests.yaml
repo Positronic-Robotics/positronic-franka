@@ -107,6 +107,42 @@ jobs:
             tests/test_workspace_bounds.cpp -o test_workspace_bounds
           ./test_workspace_bounds
 
+  arm-model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Eigen
+        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+
+      - name: Fetch the shared kinematics core
+        run: |
+          .github/scripts/fetch-shared-kinematics.sh
+          git -C shared-kinematics show HEAD:data/fr3.urdf > fr3.urdf
+
+      - uses: astral-sh/setup-uv@v5
+
+      # The test reads models that the shared-kinematics package builds. 0.1.3 is the package of shared_kinematics.ref.
+      - name: Install the shared-kinematics package
+        run: |
+          uv venv --python 3.11
+          uv pip install --python .venv/bin/python shared-kinematics==0.1.3
+
+      # The test embeds the Python of the venv and needs no libfranka.
+      - name: Run the arm model tests
+        run: |
+          py=.venv/bin/python
+          include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+          libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden -I src -I shared-kinematics/include \
+            -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
+            tests/test_arm_model_from.cpp -o test_arm_model_from -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
+          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_arm_model_from fr3.urdf
+
   plan-check:
     runs-on: ubuntu-latest
     steps:
