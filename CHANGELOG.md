@@ -8,7 +8,6 @@
 ### Changed
 - The build needs a shared kinematics core with `Guard::self_pair_limit`, and `shared_kinematics.ref` names such a commit. A local checkout in `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` needs that function too. The answers are the same as before.
 - `shared_kinematics.ref` names shared-kinematics v0.1.3, whose `SelfPair` has its own `clearance`. A local checkout of the core needs that field too.
-- `arm_model_from` moves from `bindings.cpp` to `arm_model_from.hpp`, so `tests/test_arm_model_from.cpp` checks it on models of the shared-kinematics package without libfranka.
 
 ## [0.12.6] - 2026-12-02
 
