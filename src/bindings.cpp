@@ -4,62 +4,11 @@
 #include <pybind11/eigen.h>
 #include <pybind11/operators.h>
 
+#include "arm_model_from.hpp"
 #include "robot.hpp"
 
 namespace py = pybind11;
 namespace sk = shared_kinematics;
-
-namespace {
-
-// Reads an arm model from any object with the attributes of shared_kinematics.ArmModel, so that this module does not
-// need to share pybind11 type data with the shared_kinematics module.
-sk::ArmModel arm_model_from(const py::handle& model) {
-  const auto pose = [](const py::handle& matrix) {
-    const Eigen::Matrix4d m = matrix.cast<Eigen::Matrix4d>();
-    if (!m.allFinite() || m.row(3) != Eigen::RowVector4d(0, 0, 0, 1))
-      throw std::invalid_argument("an arm model pose must be a finite 4x4 homogeneous transform");
-    Eigen::Isometry3d t;
-    t.matrix() = m;
-    return t;
-  };
-  const auto capsule = [](const py::handle& c) {
-    return sk::Capsule{c.attr("name").cast<std::string>(), c.attr("link").cast<int>(),
-                       c.attr("a").cast<Eigen::Vector3d>(), c.attr("b").cast<Eigen::Vector3d>(),
-                       c.attr("radius").cast<double>()};
-  };
-  std::vector<sk::Link> links;
-  const py::object chain = model.attr("chain");
-  for (const py::handle link : chain.attr("links"))
-    links.push_back({link.attr("name").cast<std::string>(), link.attr("parent").cast<int>(),
-                     pose(link.attr("origin")), link.attr("joint").cast<int>(),
-                     link.attr("axis").cast<Eigen::Vector3d>(), link.attr("lower").cast<double>(),
-                     link.attr("upper").cast<double>()});
-  sk::ArmModel out;
-  out.chain = sk::Chain(std::move(links));
-  for (const py::handle body : model.attr("bodies")) {
-    const std::string role = py::str(body.attr("role").attr("name"));
-    if (role != "PAD" && role != "RIGID") throw std::invalid_argument("a body role must be PAD or RIGID");
-    out.bodies.push_back({capsule(body.attr("capsule")), role == "PAD" ? sk::Role::kPad : sk::Role::kRigid,
-                          body.attr("in_planes").cast<bool>()});
-  }
-  const py::object self = model.attr("self_collision");
-  for (const py::handle c : self.attr("capsules")) out.self.capsules.push_back(capsule(c));
-  for (const py::handle pair : self.attr("pairs")) {
-    const std::string parallel = py::str(pair.attr("parallel").attr("name"));
-    if (parallel != "ANGLE" && parallel != "FRANKA_32")
-      throw std::invalid_argument("a self pair parallel test must be ANGLE or FRANKA_32");
-    out.self.pairs.push_back({pair.attr("name").cast<std::string>(), pair.attr("a").cast<std::vector<int>>(),
-                              pair.attr("b").cast<std::vector<int>>(),
-                              parallel == "ANGLE" ? sk::ParallelTest::kAngle : sk::ParallelTest::kFranka32,
-                              pair.attr("gripper").cast<bool>()});
-  }
-  out.self.clearance = self.attr("clearance").cast<double>();
-  out.base_pose = pose(model.attr("base_pose"));
-  out.validate();
-  return out;
-}
-
-}  // namespace
 
 PYBIND11_MODULE(_franka, m) {
   m.doc() = "Franka robot driver";
@@ -269,7 +218,7 @@ PYBIND11_MODULE(_franka, m) {
                        std::optional<positronic_franka::WorkspaceBounds> workspace_bounds,
                        bool clip_joint_targets_self_collision, const py::object& arm_model) {
              std::optional<sk::ArmModel> model;
-             if (!arm_model.is_none()) model = arm_model_from(arm_model);
+             if (!arm_model.is_none()) model = positronic_franka::arm_model_from(arm_model);
              return std::make_unique<positronic_franka::Robot>(
                  ip, realtime_config, relative_dynamics_factor, control_mode, control_link_timeout_s,
                  std::move(workspace_bounds), clip_joint_targets_self_collision, std::move(model));
