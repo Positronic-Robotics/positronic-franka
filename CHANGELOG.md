@@ -4,6 +4,7 @@
 
 ### Fixed
 - **Behaviour.** `Robot(arm_model=...)` keeps the own clearance of each self pair of the model (`SelfPair.clearance` of shared-kinematics 0.1.3, for example the `self_clearance` of an attachment). Before, the guards held each such pair to the clearance of the model (`self_collision.clearance`, 0.09 m on the FR3). With a wrist camera whose pairs keep 5 mm, a pose where the camera was 8.5 cm from link 5 was already below that clearance. A move to such a pose from a few µrad away then ended `BOUNDED` at its start, and so did a move that took the camera nearer link 5. A pair with no own clearance, and a model of a shared-kinematics before 0.1.3, keep the clearance of the model as before.
+- **Behaviour.** `inverse_kinematics_with_limits` pushes a self pair with its own clearance apart 1 cm above that clearance, as it does for a gripper pair. Before, it pushed such a pair apart below 0.10 m. With a wrist camera whose pairs keep 5 mm, the camera is 8.5 cm from link 5 at the posture of the IK (`IK_POSTURE_JOINTS`). A command to the flange pose of that posture, from that posture, then moved a joint by 0.5 rad and missed the pose by 73 mm. Now the answer is the posture. A model with no such pair gives the same answers as before.
 
 ### Changed
 - The build needs a shared kinematics core with `Guard::self_pair_limit`, and `shared_kinematics.ref` names such a commit. A local checkout in `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` needs that function too. The answers are the same as before.

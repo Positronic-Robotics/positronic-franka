@@ -240,10 +240,11 @@ Vector7d solve_damped_pose_ik(const Kinematics& kinematics, const Eigen::Ref<con
   return q;
 }
 
-// The IK pushes self pair `k` of `guard` apart below this clearance: IK_SELF_COLLISION_PUSH_CLEARANCE for an arm pair,
-// and the same 1 cm above its floor for a gripper pair.
+// The IK pushes self pair `k` of `guard` apart below this clearance: 1 cm above its limit for a gripper pair or a pair
+// with its own clearance, and IK_SELF_COLLISION_PUSH_CLEARANCE for any other pair.
 inline double self_pair_push_clearance(const sk::Guard& guard, std::size_t k) {
-  if (!guard.model().self.pairs[k].gripper) return IK_SELF_COLLISION_PUSH_CLEARANCE;
+  const sk::SelfPair& pair = guard.model().self.pairs[k];
+  if (!pair.gripper && !pair.clearance) return IK_SELF_COLLISION_PUSH_CLEARANCE;
   return guard.self_pair_limit(static_cast<int>(k)) + (IK_SELF_COLLISION_PUSH_CLEARANCE - IK_SELF_COLLISION_CLEARANCE);
 }
 
