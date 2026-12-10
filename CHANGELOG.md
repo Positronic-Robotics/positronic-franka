@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.8] - 2026-12-10
+
 ### Fixed
 - **Behaviour.** The plan check of the position loop takes less time at each tick. It reads the check values of the
   core with no gradient (`Guard::check_values`). On a brake path it does not read a pose that is nearer to the last
