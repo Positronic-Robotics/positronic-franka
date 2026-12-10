@@ -5,6 +5,11 @@
 ## [0.12.8] - 2026-12-10
 
 ### Fixed
+- **Behaviour.** A brake of the position loop finds whether it leaves the joint range from the extrema of its jerk
+  segments. It reads the brake point by point, every 1 ms, only when those extrema leave the range. Each extremum
+  holds every point, so the brake and the plan check are the same as before. A plan start tick reads 4 brakes, and the
+  point-by-point read of each took about 25 us. On a recorded teleop stream with two sides and the self-collision
+  clip, the slowest tick takes about a third less of the processor.
 - **Behaviour.** The plan check of the position loop takes less time at each tick. It reads the check values of the
   core with no gradient (`Guard::check_values`). On a brake path it does not read a pose that is nearer to the last
   read pose than the least margin of that pose allows: a check changes by at most the rate bounds of the core times
