@@ -24,6 +24,8 @@
 ### Changed
 - `shared_kinematics.ref` names a commit of shared-kinematics with `Guard::check_values`. A local checkout of the core
   needs that function too.
+- `shared_kinematics.ref` names a commit of shared-kinematics whose `Guard::check_values` reads each check with no
+  lookup per check. The values are the same, and a plan start tick takes less of the processor.
 
 ## [0.12.7] - 2026-12-08
 
