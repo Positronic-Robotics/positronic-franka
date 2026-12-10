@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # The impedance law needs only Eigen, so this test runs without libfranka.
       - name: Run the impedance law tests
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # The pose IK and the robot run on the shared kinematics core, at the commit in shared_kinematics.ref.
       - name: Fetch the shared kinematics core
@@ -64,7 +64,7 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # The trajectory generator needs Eigen and the vendored Ruckig, so this test runs without libfranka.
       # Ruckig needs C++20 and is built without the warning flags.
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       - name: Fetch the shared kinematics core
         run: .github/scripts/fetch-shared-kinematics.sh
@@ -115,7 +115,7 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       - name: Fetch the shared kinematics core
         run: |
@@ -152,7 +152,7 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       - name: Fetch the shared kinematics core
         run: .github/scripts/fetch-shared-kinematics.sh
@@ -177,7 +177,7 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # The pose IK and the robot run on the shared kinematics core, at the commit in shared_kinematics.ref.
       - name: Fetch the shared kinematics core
