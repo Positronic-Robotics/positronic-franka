@@ -8,6 +8,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -155,6 +156,47 @@ void each_watch_flags_a_stall_at_its_own_timeout() {
   check(long_watch.stopped_ticking(), "a 1 s watch flags a 1.2 s stall");
 }
 
+// A tick that sleeps for this takes more than TICK_BUDGET.
+constexpr milliseconds SLOW_TICK{3};
+
+void slow_tick(ControlLoopWatch& watch) {
+  const ControlLoopWatch::Tick tick(watch);
+  std::this_thread::sleep_for(SLOW_TICK);
+}
+
+void the_ticks_over_the_budget_are_reported_once_with_the_slowest() {
+  ControlLoopWatch watch(TIMEOUT);
+  check(!watch.take_slow_ticks(), "a watch with no tick reports a slow tick");
+  slow_tick(watch);
+  slow_tick(watch);
+  const std::optional<positronic_franka::SlowTicks> slow = watch.take_slow_ticks();
+  check(slow && slow->count == 2, "the two slow ticks are not reported");
+  check(slow->slowest >= SLOW_TICK, "the slowest tick is reported shorter than its sleep");
+  check(!watch.take_slow_ticks(), "the slow ticks are reported twice");
+}
+
+void the_slow_ticks_are_reported_at_most_once_in_the_report_period() {
+  ControlLoopWatch watch(TIMEOUT);
+  slow_tick(watch);
+  check(watch.take_slow_ticks().has_value(), "the first slow tick is not reported");
+  slow_tick(watch);
+  check(!watch.take_slow_ticks(), "a slow tick is reported within the report period of the last report");
+  std::this_thread::sleep_for(positronic_franka::SLOW_TICK_REPORT_PERIOD);
+  const std::optional<positronic_franka::SlowTicks> slow = watch.take_slow_ticks();
+  check(slow && slow->count == 1, "the slow tick is not reported after the report period");
+  check(slow->over >= positronic_franka::SLOW_TICK_REPORT_PERIOD, "the report covers less than the report period");
+}
+
+void the_slow_tick_line_gives_the_count_the_time_and_the_slowest() {
+  positronic_franka::SlowTicks slow;
+  slow.count = 3;
+  slow.slowest = std::chrono::microseconds(720);
+  slow.over = milliseconds(1250);
+  const std::string line = positronic_franka::slow_ticks_message(slow);
+  check(line == "Control loop: 3 of the ticks in the last 1.25 s took more than 0.50 ms; the slowest took 0.72 ms",
+        "the line is: " + line);
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +211,12 @@ int main() {
       {"a_loop_that_exited_has_not_stopped_ticking", a_loop_that_exited_has_not_stopped_ticking},
       {"a_new_loop_counts_as_ticking_from_its_start", a_new_loop_counts_as_ticking_from_its_start},
       {"each_watch_flags_a_stall_at_its_own_timeout", each_watch_flags_a_stall_at_its_own_timeout},
+      {"the_ticks_over_the_budget_are_reported_once_with_the_slowest",
+       the_ticks_over_the_budget_are_reported_once_with_the_slowest},
+      {"the_slow_ticks_are_reported_at_most_once_in_the_report_period",
+       the_slow_ticks_are_reported_at_most_once_in_the_report_period},
+      {"the_slow_tick_line_gives_the_count_the_time_and_the_slowest",
+       the_slow_tick_line_gives_the_count_the_time_and_the_slowest},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

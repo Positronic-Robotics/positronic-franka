@@ -124,11 +124,12 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      # The test reads models that the shared-kinematics package builds. 0.1.3 is the package of shared_kinematics.ref.
+      # The test reads models that the shared-kinematics package builds. 0.1.5 is the last package before
+      # shared_kinematics.ref, which adds only Guard::check_values, a function with no Python binding.
       - name: Install the shared-kinematics package
         run: |
           uv venv --python 3.11
-          uv pip install --python .venv/bin/python shared-kinematics==0.1.3
+          uv pip install --python .venv/bin/python shared-kinematics==0.1.5
 
       # The test embeds the Python of the venv and needs no libfranka.
       - name: Run the arm model tests
@@ -183,13 +184,13 @@ jobs:
         run: .github/scripts/fetch-shared-kinematics.sh
 
       # Robot runs on the fake libfranka in tests/fake_franka, so this test needs Eigen, the vendored Ruckig and the
-      # shared kinematics core only.
+      # shared kinematics core only. A test times the control ticks, so the build is optimized as the extension is.
       - name: Run the robot control link tests
         run: |
           for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
             g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
           done
-          g++ -std=c++20 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
             -I external/ruckig/include \
             -isystem /usr/include/eigen3 \
             tests/test_robot_control_link.cpp *.o -o test_robot_control_link
