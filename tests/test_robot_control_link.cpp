@@ -1,6 +1,7 @@
 // Checks how Robot in robot.hpp handles a control call stuck in libfranka, on the fake libfranka in
-// tests/fake_franka. Needs Eigen and the vendored Ruckig, built as for test_trajectory_generator:
-//   g++ -std=c++20 -pthread -I tests/fake_franka -I src -I external/ruckig/include $(pkg-config --cflags eigen3)
+// tests/fake_franka. Needs Eigen and the vendored Ruckig, built as for test_trajectory_generator, and runs from the
+// repository root, which holds tests/data:
+//   g++ -std=c++20 -O2 -pthread -I tests/fake_franka -I src -I external/ruckig/include $(pkg-config --cflags eigen3)
 //       tests/test_robot_control_link.cpp <ruckig objects> -o test_robot_control_link
 //   ./test_robot_control_link
 
@@ -8,10 +9,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -516,6 +519,89 @@ void a_target_at_each_tick_still_slows_near_a_side() {
   robot.stop();
 }
 
+// One joint target of a recorded stream, and when it came.
+struct TimedTarget {
+  int ms = 0;
+  Vector7d q;
+};
+
+// The recorded teleop stream in tests/data, read from the repository root.
+std::vector<TimedTarget> teleop_joint_targets() {
+  const char* path = "tests/data/teleop_joint_targets.txt";
+  std::ifstream in(path);
+  check(in.good(), std::string("cannot read ") + path + " from the working directory");
+  std::vector<TimedTarget> targets;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream row(line);
+    TimedTarget target;
+    row >> target.ms;
+    for (int i = 0; i < 7; ++i) row >> target.q(i);
+    check(!row.fail(), std::string("a bad line in ") + path);
+    targets.push_back(target);
+  }
+  return targets;
+}
+
+// The FR3 with a gripper, its parts bounded by the box, and the gripper in the self pairs of the clip.
+shared_kinematics::ArmModel fr3_with_gripper_bounded_and_in_the_self_pairs() {
+  shared_kinematics::ArmModel model = fr3_with_gripper_self_pairs();
+  for (const shared_kinematics::Body& body : fr3_with_gripper().bodies) model.bodies.push_back(body);
+  return model;
+}
+
+// A recorded teleop stream near a desk and a front wall, under the box and the self-collision clip, at the dynamics
+// factor of the recording. Each tick of the position loop takes at most TICK_BUDGET of the processor, and the arm
+// keeps each check of the guard at its floor at each tick.
+void a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget() {
+  const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -0.065, 0.0, -0.005},
+                                {"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.90, 0.0, -0.005}});
+  const shared_kinematics::ArmModel model = fr3_with_gripper_bounded_and_in_the_self_pairs();
+  const std::vector<TimedTarget> targets = teleop_joint_targets();
+  link().reset();
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  std::array<double, 7> start{};
+  for (int i = 0; i < 7; ++i) start[i] = targets.front().q(i);
+  link().place(start);
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 0.2, InternalImpedance{}, 10.0, bounds, true, model);
+  const std::shared_ptr<const shared_kinematics::Guard> guard =
+      positronic_franka::make_arm_guards(model, bounds, true).target;
+  const shared_kinematics::Distances at_start = guard->distances(targets.front().q);
+  double least_to_floor = std::numeric_limits<double>::infinity();
+  const auto look = [&] {
+    const shared_kinematics::Distances rows = guard->distances(Eigen::Map<const Vector7d>(link().state().q.data()));
+    for (std::size_t k = 0; k < rows.planes.size(); ++k)
+      least_to_floor = std::min(
+          least_to_floor, rows.planes[k].distance - std::min(rows.planes[k].floor, at_start.planes[k].distance));
+    for (std::size_t k = 0; k < rows.pairs.size(); ++k) {
+      const double floor = std::min(guard->self_pair_limit(static_cast<int>(k)), at_start.pairs[k].clearance);
+      least_to_floor = std::min(least_to_floor, rows.pairs[k].clearance - floor);
+    }
+  };
+  link().tick_by_hand();
+  link().time_callbacks();
+  int tick = 0;
+  for (std::size_t i = 1; i < targets.size(); ++i) {
+    robot.set_target_joints(targets[i].q);
+    for (; tick < targets[i].ms; ++tick, look()) link().tick(1);
+  }
+  for (int i = 0; i < 1000; ++i, look()) link().tick(1);
+  const std::vector<double> took = link().callback_cpu_seconds();
+  link().tick_freely();
+  robot.stop();
+  const double budget_s = std::chrono::duration<double>(positronic_franka::TICK_BUDGET).count();
+  const auto over = std::count_if(took.begin(), took.end(), [&](double s) { return s > budget_s; });
+  const double slowest = took.empty() ? 0.0 : *std::max_element(took.begin(), took.end());
+  std::cout << "  " << took.size() << " ticks; the slowest takes " << slowest * 1e3 << " ms of the processor\n";
+  check(took.size() > 10000, "the stream plays " + std::to_string(took.size()) + " ticks");
+  check(over == 0, std::to_string(over) + " of " + std::to_string(took.size()) + " ticks take more than " +
+                       std::to_string(budget_s * 1e3) + " ms; the slowest takes " + std::to_string(slowest * 1e3) +
+                       " ms");
+  check(least_to_floor >= -positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE,
+        "the arm passes a floor by " + std::to_string(-least_to_floor) + " m at a tick");
+}
+
 // A move toward `first`, then after `ticks` a move toward `second`, on the hand-ticked fake, with `bounds` and the
 // self-collision clip when `clip_self`.
 struct Retarget {
@@ -901,6 +987,8 @@ int main() {
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
       {"a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge",
        a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge},
+      {"a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget",
+       a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

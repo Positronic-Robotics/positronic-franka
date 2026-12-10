@@ -46,6 +46,7 @@ class PlanCheck {
     next_point_ = traj.elapsed();
     next_brake_ = traj.elapsed();
     start_ = distances_at_(guard, traj.position_at(next_point_));
+    set_floors_(guard);
     std::optional<PlanPass> pass;
     for (int i = 0; i < PLAN_CHECK_SAMPLES && !pass && next_point_ < traj.duration(); ++i)
       pass = check_next_point_(guard, traj);
@@ -90,31 +91,60 @@ class PlanCheck {
     return std::nullopt;
   }
 
+  // The pass at the first pose of `poses` past a floor. A check changes by at most the rate bounds of the guard times
+  // the joint change. So a pose that is nearer to the last read pose than the least margin of that pose allows is
+  // clear, and the check does not read it.
   std::optional<std::string> floor_passed_on_(const shared_kinematics::Guard& guard,
                                               const std::vector<std::array<double, 7>>& poses) const {
-    for (const std::array<double, 7>& q : poses)
-      if (std::optional<std::string> side = floor_passed_(guard, distances_at_(guard, q))) return side;
+    const Vector7d rate = guard.self_rate_bounds().cwiseMax(guard.plane_rate_bounds());
+    std::optional<Vector7d> read;
+    double margin = 0.0;
+    for (const std::array<double, 7>& pose : poses) {
+      const Vector7d q = Eigen::Map<const Vector7d>(pose.data());
+      if (read && rate.dot((q - *read).cwiseAbs()) < margin) continue;
+      const std::vector<double> values = guard.check_values(q);
+      if (std::optional<std::string> side = floor_passed_(values)) return side;
+      read = q;
+      margin = least_margin_(values);
+    }
     return std::nullopt;
   }
 
   std::optional<PlanPass> check_next_point_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_point_ = std::min(next_point_ + PLAN_CHECK_SPACING_S, traj.duration());
-    if (std::optional<std::string> side = floor_passed_(guard, distances_at_(guard, traj.position_at(next_point_))))
+    const std::array<double, 7> point = traj.position_at(next_point_);
+    if (std::optional<std::string> side = floor_passed_(guard.check_values(Eigen::Map<const Vector7d>(point.data()))))
       return PlanPass{*side, false};
     return std::nullopt;
   }
 
-  std::optional<std::string> floor_passed_(const shared_kinematics::Guard& guard,
-                                           const shared_kinematics::Distances& rows) const {
+  // The floor of each check of start_, in the order of Guard::check_values: its floor, or its value where the check
+  // started when that is less, less the path tolerance.
+  void set_floors_(const shared_kinematics::Guard& guard) {
     const double tolerance = guard.params().path_tolerance;
-    for (std::size_t k = 0; k < rows.planes.size(); ++k)
-      if (rows.planes[k].distance < std::min(rows.planes[k].floor, start_.planes[k].distance) - tolerance)
-        return rows.planes[k].side;
-    for (std::size_t k = 0; k < rows.pairs.size(); ++k)
-      if (rows.pairs[k].clearance <
-          std::min(guard.self_pair_limit(static_cast<int>(k)), start_.pairs[k].clearance) - tolerance)
-        return SELF_COLLISION_KEY;
+    floors_.clear();
+    for (std::size_t k = 0; k < start_.pairs.size(); ++k)
+      floors_.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start_.pairs[k].clearance) - tolerance);
+    for (const shared_kinematics::PlaneDistance& row : start_.planes)
+      floors_.push_back(std::min(row.floor, row.distance) - tolerance);
+  }
+
+  // The side of the first plane check of `values` past its floor, else SELF_COLLISION_KEY for a self pair past its
+  // floor. The check reads values with no gradient, because the brakes of a fast plan hold tens of poses.
+  std::optional<std::string> floor_passed_(const std::vector<double>& values) const {
+    const std::size_t pairs = start_.pairs.size();
+    for (std::size_t k = 0; k < start_.planes.size(); ++k)
+      if (values[pairs + k] < floors_[pairs + k]) return start_.planes[k].side;
+    for (std::size_t k = 0; k < pairs; ++k)
+      if (values[k] < floors_[k]) return SELF_COLLISION_KEY;
     return std::nullopt;
+  }
+
+  // The least distance of a check of `values` above its floor.
+  double least_margin_(const std::vector<double>& values) const {
+    double least = std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0; k < floors_.size(); ++k) least = std::min(least, values[k] - floors_[k]);
+    return least;
   }
 
   static std::string nearest_floor_(const shared_kinematics::Guard& guard, const shared_kinematics::Distances& rows) {
@@ -144,6 +174,7 @@ class PlanCheck {
   double next_point_ = 0.0;
   double next_brake_ = 0.0;
   shared_kinematics::Distances start_;
+  std::vector<double> floors_;
 };
 
 // The check of a straight joint move against the self pairs of a guard, as the clip checks them: at points close

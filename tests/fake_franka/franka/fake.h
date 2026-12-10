@@ -1,7 +1,8 @@
 #pragma once
 
 // A stand-in for the part of libfranka that src/robot.hpp uses. The control call ticks at 1 ms on a
-// joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
+// joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand. It
+// can keep the processor time of each callback.
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 
 #include <array>
@@ -13,6 +14,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <time.h>
 
 #include <Eigen/Geometry>
 
@@ -151,7 +155,26 @@ class Link {
     by_hand_ = false;
     ticks_left_ = 0;
     control_returns_ = 0;
+    timing_ = false;
+    callback_cpu_s_.clear();
     cv_.notify_all();
+  }
+  // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
+  void place(const std::array<double, 7>& q) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.q = state_.q_d = q;
+    state_.dq = {};
+    follow_kinematics_();
+  }
+  // From now on the control call keeps the processor time of each callback, until the next reset.
+  void time_callbacks() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    timing_ = true;
+  }
+  // The processor time of each callback since time_callbacks(), s.
+  std::vector<double> callback_cpu_seconds() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return callback_cpu_s_;
   }
   // The kinematics of the model, until the next reset. With kFr3, O_T_EE follows q.
   void use_kinematics(Kinematics kinematics) {
@@ -236,10 +259,13 @@ class Link {
         granted = by_hand_;
         in_callback_ = true;
       }
+      const double started_s = thread_cpu_seconds_();
       const Command cmd = callback(tick, period);
+      const double took_s = thread_cpu_seconds_() - started_s;
       bool by_hand = false;
       {
         std::lock_guard<std::mutex> lk(mutex_);
+        if (timing_) callback_cpu_s_.push_back(took_s);
         apply_(cmd);
         state_.time += Duration(1);
         by_hand = by_hand_;
@@ -287,6 +313,12 @@ class Link {
     if (kinematics() == Kinematics::kFr3) state_.O_T_EE = fr3_flange(state_.q).pose;
   }
   void apply_(const Torques&) {}
+  // The processor time of the calling thread, so that a wait for the CPU on a busy machine does not count.
+  static double thread_cpu_seconds_() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+  }
 
   std::mutex mutex_;
   std::condition_variable cv_;
@@ -298,6 +330,8 @@ class Link {
   bool in_control_ = false;
   bool in_callback_ = false;
   int control_returns_ = 0;
+  bool timing_ = false;
+  std::vector<double> callback_cpu_s_;
 };
 
 inline Link& link() {

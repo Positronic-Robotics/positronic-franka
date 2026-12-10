@@ -320,6 +320,9 @@ class Robot {
       st.error = 1;
       st.error_message += st.error_message.empty() ? control_link_lost_ : "; " + control_link_lost_;
     }
+    // Written here, not in the control loop, so that the write takes no time from a tick.
+    if (const std::optional<SlowTicks> slow = loop_watch_.take_slow_ticks())
+      std::cerr << slow_ticks_message(*slow) << std::endl;
     return st;
   }
 
@@ -605,11 +608,11 @@ private:
          slowed_by = std::optional<std::string>{},
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
                                                        franka::Duration period) mutable -> franka::JointPositions {
+          const ControlLoopWatch::Tick ticking(loop_watch_);
           {
             std::lock_guard<std::mutex> lk(last_state_mutex_);
             last_state_ = std::make_unique<franka::RobotState>(st);
           }
-          loop_watch_.tick();
           const std::uint64_t seen = guard.version;
           refresh_loop_guard_(guard);
           // New guards start at full speed, with no side that slowed the plan.
@@ -724,6 +727,7 @@ private:
          target = Vector7d(Vector7d::Zero()),
          guard = LoopGuard{},
          line_check = LineCheck{}](const franka::RobotState& st, franka::Duration period) mutable -> franka::Torques {
+          const ControlLoopWatch::Tick ticking(loop_watch_);
           const Vector7d q = Eigen::Map<const Vector7d>(st.q.data());
           const Vector7d dq = Eigen::Map<const Vector7d>(st.dq.data());
 
@@ -808,7 +812,6 @@ private:
             last_state_ = std::make_unique<franka::RobotState>(st);
             last_software_ref_ = ref;
           }
-          loop_watch_.tick();
 
           const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
           const auto cor = model_->coriolis(st);

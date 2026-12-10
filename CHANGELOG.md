@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Behaviour.** The plan check of the position loop takes less time at each tick. It reads the check values of the
+  core with no gradient (`Guard::check_values`). On a brake path it does not read a pose that is nearer to the last
+  read pose than the least margin of that pose allows: a check changes by at most the rate bounds of the core times
+  the joint change, so such a pose is clear. The check reads the same points and brakes at the same ticks as before.
+  On a recorded teleop stream with two sides and the self-collision clip, at -O2, the slowest tick took about 1.9 ms of
+  the processor and now takes about 0.3 ms. A tick over 1 ms stops the arm with a discontinuity error.
+
+### Added
+- `TICK_BUDGET` (0.5 ms). A control tick that takes longer counts as slow. `Robot.state()` writes a line to stderr at
+  most once a second when ticks were slow, with their count and the slowest.
+
+### Changed
+- `shared_kinematics.ref` names a commit of shared-kinematics with `Guard::check_values`. A local checkout of the core
+  needs that function too.
+
 ## [0.12.7] - 2026-12-08
 
 ### Fixed
