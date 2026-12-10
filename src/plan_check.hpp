@@ -92,8 +92,8 @@ class PlanCheck {
   }
 
   // The pass at the first pose of `poses` past a floor. A check changes by at most the rate bounds of the guard times
-  // the joint change. So a pose that is nearer to the last read pose than the least margin of that pose allows is
-  // clear, and the check does not read it.
+  // the joint change. A pose is clear, and the check does not read it, when it is nearer to the last read pose than
+  // the least margin of that pose allows.
   std::optional<std::string> floor_passed_on_(const shared_kinematics::Guard& guard,
                                               const std::vector<std::array<double, 7>>& poses) const {
     const Vector7d rate = guard.self_rate_bounds().cwiseMax(guard.plane_rate_bounds());

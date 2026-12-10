@@ -1,8 +1,7 @@
 #pragma once
 
 // A stand-in for the part of libfranka that src/robot.hpp uses. The control call ticks at 1 ms on a
-// joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand. It
-// can keep the processor time of each callback.
+// joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 
 #include <array>
