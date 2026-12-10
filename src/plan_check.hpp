@@ -46,7 +46,7 @@ class PlanCheck {
     next_point_ = traj.elapsed();
     next_brake_ = traj.elapsed();
     start_ = distances_at_(guard, traj.position_at(next_point_));
-    set_floors_(guard);
+    floors_ = floors_of_(guard, start_);
     std::optional<PlanPass> pass;
     for (int i = 0; i < PLAN_CHECK_SAMPLES && !pass && next_point_ < traj.duration(); ++i)
       pass = check_next_point_(guard, traj);
@@ -118,15 +118,17 @@ class PlanCheck {
     return std::nullopt;
   }
 
-  // The floor of each check of start_, in the order of Guard::check_values: its floor, or its value where the check
-  // started when that is less, less the path tolerance.
-  void set_floors_(const shared_kinematics::Guard& guard) {
+  // The floor of each check of `start`, in the order of Guard::check_values: its floor, or its value at `start` when
+  // that is less, less the path tolerance.
+  static std::vector<double> floors_of_(const shared_kinematics::Guard& guard,
+                                        const shared_kinematics::Distances& start) {
     const double tolerance = guard.params().path_tolerance;
-    floors_.clear();
-    for (std::size_t k = 0; k < start_.pairs.size(); ++k)
-      floors_.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start_.pairs[k].clearance) - tolerance);
-    for (const shared_kinematics::PlaneDistance& row : start_.planes)
-      floors_.push_back(std::min(row.floor, row.distance) - tolerance);
+    std::vector<double> floors;
+    for (std::size_t k = 0; k < start.pairs.size(); ++k)
+      floors.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start.pairs[k].clearance) - tolerance);
+    for (const shared_kinematics::PlaneDistance& row : start.planes)
+      floors.push_back(std::min(row.floor, row.distance) - tolerance);
+    return floors;
   }
 
   // The side of the first plane check of `values` past its floor, else SELF_COLLISION_KEY for a self pair past its
