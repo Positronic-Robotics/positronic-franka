@@ -307,9 +307,7 @@ ruckig::Trajectory<7> random_brake(std::mt19937& rng, ruckig::Synchronization sy
   return brake;
 }
 
-// The extrema of the segments of a brake keep a joint inside a range only when no point of the brake, read every
-// millisecond, leaves it. A range just inside the points of one joint must not hold that joint. A range 1 mrad past
-// the start and the points of each joint holds the brake.
+// brake_stays_inside holds a brake only when brake_leaves_range_by_points finds no point of it outside the range.
 void a_brake_inside_by_its_segments_has_no_point_outside_the_range() {
   std::mt19937 rng(23);
   const ruckig::Synchronization syncs[] = {ruckig::Synchronization::Time, ruckig::Synchronization::Phase,
