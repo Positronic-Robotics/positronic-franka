@@ -6,6 +6,7 @@
 //   ./test_robot_control_link
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +25,30 @@
 
 #include "fr3_with_gripper.hpp"
 #include "robot.hpp"
+
+namespace {
+
+// Each operator new of the process, so that a test can count what the control thread allocates.
+std::atomic<std::uint64_t> operator_news{0};
+
+}  // namespace
+
+void* operator new(std::size_t size) {
+  operator_news.fetch_add(1, std::memory_order_relaxed);
+  if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t size, std::align_val_t align) {
+  operator_news.fetch_add(1, std::memory_order_relaxed);
+  const auto alignment = static_cast<std::size_t>(align);
+  if (void* p = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment)) return p;
+  throw std::bad_alloc();
+}
+// Not inlined: GCC reads an inlined free() of memory from operator new as a mismatch (-Wmismatched-new-delete).
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -838,6 +864,33 @@ void with_no_bounds_the_torque_loop_moves_the_reference_at_its_joint_cap() {
   robot.stop();
 }
 
+// With no bounds, a tick of the loop of `mode` takes no memory through operator new, so it never waits on the allocator.
+void check_a_tick_with_no_bounds_allocates_nothing(const positronic_franka::ControlMode& mode, const std::string& loop) {
+  Robot robot = make_bounded_robot(std::nullopt, mode, false, 10.0);
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.0));
+  check(wait_until([&] { return robot.state().time > 0.0; }), "the " + loop + " loop does not tick");
+  link().tick_by_hand();
+  const double start_s = robot.state().time;
+  const std::uint64_t before = operator_news.load();
+  link().tick(200);
+  const std::uint64_t made = operator_news.load() - before;
+  const double ticked_s = robot.state().time - start_s;
+  const GoalStatus status = robot.goal().status;
+  link().tick_freely();
+  robot.stop();
+  check(ticked_s > 0.199, "the " + loop + " loop ticks " + std::to_string(ticked_s) + " s, not 200 ticks");
+  check(status == GoalStatus::IN_FLIGHT, "the " + loop + " move ends before the ticks are counted");
+  check(made == 0, "200 ticks of the " + loop + " loop make " + std::to_string(made) + " allocations");
+}
+
+void with_no_bounds_a_tick_of_the_position_loop_allocates_nothing() {
+  check_a_tick_with_no_bounds_allocates_nothing(InternalImpedance{}, "position");
+}
+
+void with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing() {
+  check_a_tick_with_no_bounds_allocates_nothing(SoftwareImpedance{}, "torque");
+}
+
 // The state keeps, per side, the deepest pass of a part past its floor at the measured joints.
 void the_state_keeps_the_deepest_pass_past_a_floor() {
   const WorkspaceBounds wall({{"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.30, 0.0, -0.005}});
@@ -982,6 +1035,10 @@ int main() {
        near_a_side_the_torque_loop_reference_keeps_to_its_joint_cap},
       {"with_no_bounds_the_torque_loop_moves_the_reference_at_its_joint_cap",
        with_no_bounds_the_torque_loop_moves_the_reference_at_its_joint_cap},
+      {"with_no_bounds_a_tick_of_the_position_loop_allocates_nothing",
+       with_no_bounds_a_tick_of_the_position_loop_allocates_nothing},
+      {"with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing",
+       with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing},
       {"the_state_keeps_the_deepest_pass_past_a_floor", the_state_keeps_the_deepest_pass_past_a_floor},
       {"the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster",
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
