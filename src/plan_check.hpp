@@ -31,7 +31,7 @@ constexpr int PLAN_CHECK_BRAKES = 4;
 // Where the plan check finds a bounded part past its floor at a side, or two links closer than the clearance.
 struct PlanPass {
   // The side, or SELF_COLLISION_KEY. It views a name in the storage of the check that found it, valid until the next
-  // start, step or brakes_at of that check.
+  // start or step of that check, or its end. brakes_at keeps it valid.
   std::string_view side;
   // Whether it is on a brake from a point of the plan, not at a point of the plan.
   bool on_a_brake = false;
