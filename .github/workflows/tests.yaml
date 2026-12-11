@@ -125,7 +125,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       # The test reads models that the shared-kinematics package builds. 0.1.5 is the last package before
-      # shared_kinematics.ref, which adds Guard::check_values and makes it faster, with no change to the Python binding.
+      # shared_kinematics.ref, which adds Guard::check_values and the Guard calls that take a Scratch, with no change to
+      # the Python binding.
       - name: Install the shared-kinematics package
         run: |
           uv venv --python 3.11

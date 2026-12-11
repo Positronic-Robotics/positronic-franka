@@ -440,8 +440,9 @@ void near_a_side_the_velocity_scale_steps_in_halves_and_the_plan_ends_at_its_tar
   TrajectoryGenerator traj = from_rest(true);
   check(traj.set_target(target), "the plan is refused");
   int steps = 0, fast = 0, ticks = 0;
+  sk::Guard::Scratch scratch;
   while (traj.active() && ticks < 20000) {
-    const positronic_franka::VelocityStep step = positronic_franka::velocity_step_near(box, traj, DT);
+    const positronic_franka::VelocityStep step = positronic_franka::velocity_step_near(box, traj, DT, scratch);
     if (step.scale != traj.velocity_scale()) {
       ++steps;
       const double halvings = -std::log2(step.scale);
@@ -467,8 +468,9 @@ void far_from_the_sides_the_velocity_scale_stays_1() {
   const sk::Guard box = box_guard(a_front_wall(1.0));
   TrajectoryGenerator traj = from_rest(true);
   check(traj.set_target(leaning_forward()), "the plan is refused");
+  sk::Guard::Scratch scratch;
   while (traj.active()) {
-    const positronic_franka::VelocityStep step = positronic_franka::velocity_step_near(box, traj, DT);
+    const positronic_franka::VelocityStep step = positronic_franka::velocity_step_near(box, traj, DT, scratch);
     check(step.scale == 1.0 && !step.slowest, "the scale steps far from the wall");
     traj.step(DT);
   }
@@ -492,7 +494,7 @@ void a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes() {
   traj.step(0.0);
   check(traj.set_target(fold), "the plan is refused");
   const std::optional<positronic_franka::PlanPass> pass = first_pass(guard, traj);
-  check(!pass, "the plan check stops the move at " + (pass ? pass->side : std::string()));
+  check(!pass, "the plan check stops the move at " + (pass ? std::string(pass->side) : std::string()));
   positronic_franka::LineCheck line;
   line.start(guard, home, fold);
   bool found = false;
@@ -503,13 +505,16 @@ void a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes() {
 // A plan whose brake from where it is now the planner refuses.
 struct RefusesABrakeNow {
   double elapsed() const { return 0.0; }
-  std::optional<std::vector<std::array<double, 7>>> brake_poses_at(double, double) const { return std::nullopt; }
+  template <typename Visit>
+  bool for_each_brake_pose(double, double, Visit&&) const {
+    return false;
+  }
 };
 
 // A refused brake now is no stop that passes a floor, so the loop brakes, and brake_before raises.
 void a_brake_from_a_later_point_past_a_side_brakes_when_the_planner_refuses_a_brake_now() {
   const sk::Guard box = box_guard(a_front_wall(1.0));
-  const positronic_franka::PlanCheck plan_check;
+  positronic_franka::PlanCheck plan_check;
   check(plan_check.brakes_at(positronic_franka::PlanPass{"front", true}, box, RefusesABrakeNow{}),
         "a later brake past a side with a refused brake now keeps the plan");
   check(plan_check.brakes_at(positronic_franka::PlanPass{"front", false}, box, RefusesABrakeNow{}),

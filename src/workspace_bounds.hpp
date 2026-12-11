@@ -6,7 +6,9 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -117,13 +119,51 @@ struct GuardReport {
   // A side that no part passed has no entry.
   std::map<std::string, double> deepest;
 
-  void count_binding(const std::string& key) { ++bindings[key]; }
-  void count_slowed(const std::string& side) { ++slowed_ticks[side]; }
-  void record_depth(const std::string& side, double past_floor) {
-    if (!(past_floor > 0.0)) return;
-    auto [it, added] = deepest.emplace(side, past_floor);
-    if (!added) it->second = std::max(it->second, past_floor);
+};
+
+// The counts of a GuardReport in storage sized for its keys at the start, so that a control tick counts with no heap
+// allocation. The keys are the sides of the bounds and SELF_COLLISION_KEY.
+class GuardCounts {
+ public:
+  explicit GuardCounts(const std::optional<WorkspaceBounds>& bounds = std::nullopt) {
+    if (bounds)
+      for (const Side& side : bounds->sides()) keys_.push_back(side.name);
+    keys_.push_back(SELF_COLLISION_KEY);
+    bindings_.assign(keys_.size(), 0);
+    slowed_ticks_.assign(keys_.size(), 0);
+    deepest_.assign(keys_.size(), 0.0);
   }
+
+  void count_binding(std::string_view key) { ++bindings_[at_(key)]; }
+  void count_slowed(std::string_view side) { ++slowed_ticks_[at_(side)]; }
+  void record_depth(std::string_view side, double past_floor) {
+    if (!(past_floor > 0.0)) return;
+    double& deepest = deepest_[at_(side)];
+    deepest = std::max(deepest, past_floor);
+  }
+
+  // The report, with an entry for each key that a count reached.
+  GuardReport report() const {
+    GuardReport out;
+    for (std::size_t i = 0; i < keys_.size(); ++i) {
+      if (bindings_[i] > 0) out.bindings.emplace(keys_[i], bindings_[i]);
+      if (slowed_ticks_[i] > 0) out.slowed_ticks.emplace(keys_[i], slowed_ticks_[i]);
+      if (deepest_[i] > 0.0) out.deepest.emplace(keys_[i], deepest_[i]);
+    }
+    return out;
+  }
+
+ private:
+  std::size_t at_(std::string_view key) const {
+    for (std::size_t i = 0; i < keys_.size(); ++i)
+      if (keys_[i] == key) return i;
+    throw std::invalid_argument("the guard report has no key '" + std::string(key) + "'");
+  }
+
+  std::vector<std::string> keys_;
+  std::vector<std::uint64_t> bindings_;
+  std::vector<std::uint64_t> slowed_ticks_;
+  std::vector<double> deepest_;
 };
 
 }  // namespace positronic_franka

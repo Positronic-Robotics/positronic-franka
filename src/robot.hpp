@@ -12,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -268,7 +269,8 @@ class Robot {
         clip_joint_targets_self_collision_(clip_joint_targets_self_collision),
         arm_model_(arm_model ? std::move(*arm_model) : fr3_arm_model()),
         workspace_bounds_(std::move(workspace_bounds)),
-        guards_(make_arm_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_)) {
+        guards_(make_arm_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_)),
+        guard_counts_(workspace_bounds_) {
     model_ = std::make_unique<franka::Model>(robot_->loadModel());
     // Force-apply: the equality guard in set_control_mode must not skip pushing k_theta when the
     // requested mode happens to equal the default — the robot may persist stiffness from past sessions.
@@ -312,7 +314,7 @@ class Robot {
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
       if (workspace_bounds_) st.bounds_hash = workspace_bounds_->hash();
-      st.guard = guard_report_;
+      st.guard = guard_counts_.report();
       st.committed_target = committed_target_;
     }
     // A stuck loop serves the same cached state for good, so no robot error can appear in it.
@@ -346,7 +348,7 @@ class Robot {
     std::lock_guard<std::mutex> lk(guard_mutex_);
     workspace_bounds_ = bounds;
     guards_ = std::move(guards);
-    guard_report_ = GuardReport{};
+    guard_counts_ = GuardCounts(bounds);
     ++guards_version_;
   }
 
@@ -457,7 +459,7 @@ class Robot {
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
       committed_target_ = guarded.q;
-      for (const std::string& key : guarded.bound) guard_report_.count_binding(key);
+      for (const std::string& key : guarded.bound) guard_counts_.count_binding(key);
     }
     {
       std::lock_guard<std::mutex> lk(target_mutex_);
@@ -605,7 +607,7 @@ private:
          stopping = false,
          guard = LoopGuard{},
          plan_check = PlanCheck{},
-         slowed_by = std::optional<std::string>{},
+         slowed_by = std::optional<std::string_view>{},
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
                                                        franka::Duration period) mutable -> franka::JointPositions {
           const ControlLoopWatch::Tick ticking(loop_watch_);
@@ -750,9 +752,9 @@ private:
             elapsed_s = 0.0;
             deadline_s = std::exchange(target_deadline_s_, 0.0);
             has_target_.store(false);
-            line_check = LineCheck{};
+            line_check.clear();
           } else if (stopping) {
-            line_check = LineCheck{};
+            line_check.clear();
           }
           // The guard checked the move from where the reference was then. From where it is now, check its self pairs
           // again.
@@ -786,8 +788,7 @@ private:
             next_ref = limit_tool_point_speed(ref, next_ref, J_ref.topRows<3>(), *max_tool_point_speed,
                                               period.toSec());
           }
-          if (guard.box && next_ref != ref)
-            next_ref = slow_near_the_box_(*guard.box, guard.version, ref, next_ref, target, period.toSec());
+          if (guard.box && next_ref != ref) next_ref = slow_near_the_box_(guard, ref, next_ref, target, period.toSec());
           ref = line_check.within_checked(next_ref);
 
           // The position loop's arrival rule: there is no arrival to test while the reference still moves.
@@ -800,7 +801,7 @@ private:
               // as not reached.
               if (outcome == Arrival::Stalled) {
                 ref = target = q;
-                line_check = LineCheck{};
+                line_check.clear();
               }
             }
           }
@@ -1054,7 +1055,7 @@ private:
     return guards_;
   }
 
-  // What a control loop takes from the guards.
+  // What a control loop takes from the guards, and the storage of its box calls, which it reuses at each tick.
   struct LoopGuard {
     // The guard of the box; empty with no bounds.
     std::shared_ptr<const sk::Guard> box;
@@ -1062,6 +1063,8 @@ private:
     std::shared_ptr<const sk::Guard> target;
     // The generation of these guards. The loop writes to the guard report only while it is the generation in force.
     std::uint64_t version = 0;
+    sk::Guard::Scratch scratch;
+    sk::Distances rows;
   };
 
   // Gives a control loop the guards in force when set_workspace_bounds changed them since it last looked.
@@ -1076,14 +1079,14 @@ private:
   // Ends the torque-loop move to `target` at `stop`, the last point before a bounded part passes its floor at `side`, or
   // two links come closer than the clearance at SELF_COLLISION_KEY. The goal ends BOUNDED, and the committed target
   // becomes `stop`. Returns `stop`.
-  Vector7d end_the_torque_move_short_(const std::string& side, const Vector7d& stop, std::uint64_t version,
+  Vector7d end_the_torque_move_short_(std::string_view side, const Vector7d& stop, std::uint64_t version,
                                       std::uint64_t goal, const Vector7d& target) {
     {
       std::lock_guard<std::mutex> lk(goal_mutex_);
       if (goal_id_ == goal && goal_status_ == GoalStatus::IN_FLIGHT) goal_bounded_ = true;
     }
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    if (guards_version_.load() == version) guard_report_.count_binding(side);
+    if (guards_version_.load() == version) guard_counts_.count_binding(side);
     if (committed_target_ == target) committed_target_ = stop;
     return stop;
   }
@@ -1093,16 +1096,16 @@ private:
   // the plan past a floor, at a step down that the planner refuses, and on a brake from a later point past a floor
   // when a brake now does not pass a floor. `slowed_by` keeps the side of the last step down. It runs
   // on each tick, also on a tick that takes a new target.
-  void step_the_plan_check_(const LoopGuard& guard, TrajectoryGenerator& traj, PlanCheck& plan_check,
-                            std::optional<std::string>& slowed_by, std::uint64_t goal, const Vector7d& target) {
+  void step_the_plan_check_(LoopGuard& guard, TrajectoryGenerator& traj, PlanCheck& plan_check,
+                            std::optional<std::string_view>& slowed_by, std::uint64_t goal, const Vector7d& target) {
     if (guard.box) {
-      const VelocityStep step = velocity_step_near(*guard.box, traj, TrajectoryGenerator::NOMINAL_DT);
+      const VelocityStep step = velocity_step_near(*guard.box, traj, TrajectoryGenerator::NOMINAL_DT, guard.scratch);
       if (step.slowest) slowed_by = step.slowest;
       const std::uint64_t plan = traj.plan_number();
       const bool planned = step.scale == traj.velocity_scale() || traj.set_velocity_scale(step.scale);
       if (traj.active() && traj.velocity_scale() < 1.0 && slowed_by) {
         std::lock_guard<std::mutex> lk(guard_mutex_);
-        if (guards_version_.load() == guard.version) guard_report_.count_slowed(*slowed_by);
+        if (guards_version_.load() == guard.version) guard_counts_.count_slowed(*slowed_by);
       }
       if (!planned && step.slowest) {
         brake_before_a_floor_(*step.slowest, traj, guard.version, goal, target);
@@ -1118,7 +1121,7 @@ private:
   }
 
   // Brakes the position loop at a pass that the plan check found, when PlanCheck::brakes_at says so.
-  void brake_at_a_pass_(const std::optional<PlanPass>& pass, const LoopGuard& guard, const PlanCheck& plan_check,
+  void brake_at_a_pass_(const std::optional<PlanPass>& pass, const LoopGuard& guard, PlanCheck& plan_check,
                         TrajectoryGenerator& traj, std::uint64_t goal, const Vector7d& target) {
     if (pass && plan_check.brakes_at(*pass, *guard.target, traj))
       brake_before_a_floor_(pass->side, traj, guard.version, goal, target);
@@ -1127,7 +1130,7 @@ private:
   // Brakes the position loop, whose plan to `target` takes a bounded part past its floor at `side`, or two links closer
   // than the clearance at SELF_COLLISION_KEY. The goal ends BOUNDED, and the committed target becomes the point where
   // the brake stops. A refused brake stops the loop with an error.
-  void brake_before_a_floor_(const std::string& side, TrajectoryGenerator& traj, std::uint64_t version,
+  void brake_before_a_floor_(std::string_view side, TrajectoryGenerator& traj, std::uint64_t version,
                              std::uint64_t goal, const Vector7d& target) {
     brake_before(traj, side);
     {
@@ -1136,30 +1139,34 @@ private:
     }
     const std::array<double, 7> stop = traj.position_at(traj.duration());
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    if (guards_version_.load() == version) guard_report_.count_binding(side);
+    if (guards_version_.load() == version) guard_counts_.count_binding(side);
     if (committed_target_ == target) committed_target_ = Eigen::Map<const Vector7d>(stop.data());
   }
 
   // Keeps, per side, the deepest pass of a bounded part past its floor at the measured joints.
-  void record_deepest_(const LoopGuard& guard, const Vector7d& q) {
+  void record_deepest_(LoopGuard& guard, const Vector7d& q) {
     if (!guard.box) return;
-    const sk::Distances rows = guard.box->distances(q);
+    guard.box->distances(q, guard.scratch, guard.rows);
     std::lock_guard<std::mutex> lk(guard_mutex_);
     if (guards_version_.load() != guard.version) return;
-    for (const sk::PlaneDistance& row : rows.planes) guard_report_.record_depth(row.side, row.floor - row.distance);
+    for (const sk::PlaneDistance& row : guard.rows.planes)
+      guard_counts_.record_depth(row.side, row.floor - row.distance);
   }
 
   // The step of the reference from `ref` to `next`, times the speed scale of the box. It keeps its direction. Near a
   // floor the scale falls toward 0, so within BOX_HOLD_TOLERANCE of the target, which the clip checked, the reference
   // takes the target when the caps let `next` reach it.
-  Vector7d slow_near_the_box_(const sk::Guard& box, std::uint64_t version, const Vector7d& ref, const Vector7d& next,
-                              const Vector7d& target, double dt) {
+  Vector7d slow_near_the_box_(LoopGuard& guard, const Vector7d& ref, const Vector7d& next, const Vector7d& target,
+                              double dt) {
     if (!(dt > 0.0)) return next;
-    const sk::ScaleResult scale = box.speed_scale(ref, next - ref, dt);
+    const sk::Guard& box = *guard.box;
+    const Vector7d step = next - ref;
+    const sk::ScaleBound scale = box.speed_scale(ref, step, dt, guard.scratch);
     if (!(scale.s < 1.0)) return next;
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
-      if (scale.slowest && guards_version_.load() == version) guard_report_.count_slowed(*scale.slowest);
+      const std::optional<std::string_view> side = side_of(box, scale);
+      if (side && guards_version_.load() == guard.version) guard_counts_.count_slowed(*side);
     }
     const Vector7d slowed = ref + scale.s * (next - ref);
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
@@ -1268,7 +1275,7 @@ private:
   ArmGuards guards_;
   // Counts the changes of guards_, so a control loop takes a new box guard without a lock on each tick.
   std::atomic<std::uint64_t> guards_version_{1};
-  GuardReport guard_report_;
+  GuardCounts guard_counts_;
   std::optional<Vector7d> committed_target_;
   // A gains-only SoftwareImpedance change, picked up by the running torque loop mid-session.
   SoftwareImpedance new_gains_;

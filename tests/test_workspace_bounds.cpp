@@ -19,6 +19,7 @@
 
 namespace {
 
+using positronic_franka::GuardCounts;
 using positronic_franka::GuardReport;
 using positronic_franka::Side;
 using positronic_franka::SideKind;
@@ -127,19 +128,27 @@ void a_turned_and_moved_base_pose_is_taken() {
 }
 
 void the_report_counts_bindings_and_keeps_the_deepest_pass() {
-  GuardReport report;
-  report.count_binding("desk");
-  report.count_binding("desk");
-  report.count_binding("self");
+  std::vector<Side> sides = desk_and_front();
+  sides.push_back({"left", SideKind::kSurface, Eigen::Vector3d::UnitY(), 0.5, 0.0, -0.005});
+  GuardCounts counts{WorkspaceBounds(sides)};
+  check(counts.report().bindings.empty() && counts.report().slowed_ticks.empty() && counts.report().deepest.empty(),
+        "a new report has an entry");
+  counts.count_binding("desk");
+  counts.count_binding("desk");
+  counts.count_binding("self");
+  counts.count_slowed("front");
+  counts.record_depth("desk", 0.002);
+  counts.record_depth("desk", 0.001);
+  counts.record_depth("front", 0.0);
+  counts.record_depth("front", -0.01);
+  counts.record_depth("left", std::numeric_limits<double>::quiet_NaN());
+  const GuardReport report = counts.report();
   check(report.bindings.at("desk") == 2 && report.bindings.at("self") == 1 && report.bindings.size() == 2,
         "the bindings are not counted per key");
-  report.record_depth("desk", 0.002);
-  report.record_depth("desk", 0.001);
-  report.record_depth("front", 0.0);
-  report.record_depth("front", -0.01);
-  report.record_depth("left", std::numeric_limits<double>::quiet_NaN());
+  check(report.slowed_ticks.size() == 1 && report.slowed_ticks.at("front") == 1, "the slowed ticks are not counted");
   check(report.deepest.size() == 1 && report.deepest.at("desk") == 0.002,
         "the report keeps more than the deepest pass of each side");
+  check(refused([&] { counts.count_binding("back"); }), "a count at a side that the bounds do not have is taken");
 }
 
 shared_kinematics::ArmModel fr3_with_a_gripper_body() {
