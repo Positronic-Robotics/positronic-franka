@@ -399,9 +399,9 @@ class Robot {
       // the arm hit something, and only the caller knows whether resuming is safe.
       // Best effort — if the state read itself fails, let the loop report what is wrong.
       std::string robot_errors;
-      std::unique_ptr<franka::RobotState> preflight;
+      std::optional<franka::RobotState> preflight;
       try {
-        preflight = std::make_unique<franka::RobotState>(read_robot_state_());
+        preflight = read_robot_state_();
         if (const auto errors = preflight->current_errors; static_cast<bool>(errors)) {
           robot_errors = static_cast<std::string>(errors);
         }
@@ -611,7 +611,7 @@ private:
           const ControlLoopWatch::Tick ticking(loop_watch_);
           {
             std::lock_guard<std::mutex> lk(last_state_mutex_);
-            last_state_ = std::make_unique<franka::RobotState>(st);
+            last_state_ = st;
           }
           const std::uint64_t seen = guard.version;
           refresh_loop_guard_(guard);
@@ -809,7 +809,7 @@ private:
           // snapshot can never pair them from different ticks.
           {
             std::lock_guard<std::mutex> lk(last_state_mutex_);
-            last_state_ = std::make_unique<franka::RobotState>(st);
+            last_state_ = st;
             last_software_ref_ = ref;
           }
 
@@ -1212,7 +1212,7 @@ private:
   std::pair<franka::RobotState, std::optional<Vector7d>> read_state_snapshot_() {
     if (control_running_.load()) {
       std::lock_guard<std::mutex> lk(last_state_mutex_);
-      if (last_state_ != nullptr) return {*last_state_, last_software_ref_};
+      if (last_state_) return {*last_state_, last_software_ref_};
     }
     return {robot_->readOnce(), std::nullopt};
   }
@@ -1238,7 +1238,8 @@ private:
   bool goal_bounded_ = false;
 
   std::mutex last_state_mutex_;
-  std::unique_ptr<franka::RobotState> last_state_;
+  // A tick copies into this storage, so the control thread allocates nothing to publish its state.
+  std::optional<franka::RobotState> last_state_;
   // The software-impedance loop's reference, published so state() can report the tracked q_d; empty
   // whenever the torque loop is not running.
   std::optional<Vector7d> last_software_ref_;

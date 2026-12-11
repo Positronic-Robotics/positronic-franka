@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+- A control tick copies the robot state into storage that the `Robot` keeps. It no longer allocates a new state on
+  the heap at each tick. With no workspace bounds and no clip, a tick of either loop makes no heap allocation.
+  `state()` returns the same values as before.
+
 ## [0.12.9] - 2026-12-11
 
 ### Fixed
