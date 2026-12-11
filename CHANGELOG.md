@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.9] - 2026-12-11
+
 ### Fixed
 - **Behaviour.** A brake of the position loop finds whether it leaves the joint range from the extrema of its jerk
   segments. It reads the brake point by point, every 1 ms, only when those extrema leave the range. Each extremum
