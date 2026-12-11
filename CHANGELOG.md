@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Behaviour.** A brake of the position loop finds whether it leaves the joint range from the extrema of its jerk
+  segments. It reads the brake point by point, every 1 ms, only when those extrema leave the range. Each extremum
+  holds every point, so the brake and the plan check are the same as before. A plan start tick reads 4 brakes, and the
+  point-by-point read of each took about 25 us. On a recorded teleop stream with two sides and the self-collision
+  clip, the slowest tick takes about a third less of the processor.
+
+### Changed
+- `shared_kinematics.ref` names a commit of shared-kinematics whose `Guard::check_values` reads each check with no
+  lookup per check. The values are the same, and a plan start tick takes less of the processor.
+
 ## [0.12.8] - 2026-12-10
 
 ### Fixed

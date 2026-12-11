@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <optional>
+#include <tuple>
 #include <vector>
 #include <utility>
 
@@ -25,11 +28,72 @@ struct JointRange {
   std::array<double, 7> upper;
 };
 
+// The least and the most position of one joint of a brake over `duration` s: the two ends of each jerk segment of its
+// profile, and each time in a segment where its velocity is 0. Ruckig's own extrema also hold the target position,
+// which a velocity brake does not have.
+inline std::pair<double, double> brake_position_extrema(const ruckig::Profile& p, double duration) {
+  double lowest = std::numeric_limits<double>::infinity();
+  double highest = -lowest;
+  const auto hold = [&](double t, double p0, double v0, double a0, double j) {
+    const double at = std::get<0>(ruckig::integrate(t, p0, v0, a0, j));
+    lowest = std::min(lowest, at);
+    highest = std::max(highest, at);
+  };
+  // The joint moves by p0 + v0 t + a0 t^2 / 2 + j t^3 / 6 on a segment of `length` s.
+  const auto segment = [&](double length, double p0, double v0, double a0, double j) {
+    hold(0.0, p0, v0, a0, j);
+    hold(length, p0, v0, a0, j);
+    const double d = a0 * a0 - 2.0 * j * v0;
+    std::array<double, 2> stops = {-1.0, -1.0};
+    if (j != 0.0 && d >= 0.0)
+      stops = {(-a0 - std::sqrt(d)) / j, (-a0 + std::sqrt(d)) / j};
+    else if (j == 0.0 && a0 != 0.0)
+      stops[0] = -v0 / a0;
+    for (double stop : stops)
+      if (stop > 0.0 && stop < length) hold(stop, p0, v0, a0, j);
+  };
+  // A brake profile of the start state leaves the rest of its two segments at 0.
+  for (size_t k = 0; k < 2; ++k)
+    if (p.brake.t[k] > 0.0) segment(p.brake.t[k], p.brake.p[k], p.brake.v[k], p.brake.a[k], p.brake.j[k]);
+  for (size_t k = 0; k < 7; ++k) segment(p.t[k], p.p[k], p.v[k], p.a[k], p.j[k]);
+  // After its last segment the joint keeps its acceleration up to the end of the brake.
+  segment(std::max(0.0, duration - p.brake.duration - p.t_sum.back()), p.p.back(), p.v.back(), p.a.back(), 0.0);
+  return {lowest, highest};
+}
+
 // Ruckig trajectory generator, evaluated at libfranka's measured period: fixed 1 ms steps produce
 // velocity and acceleration discontinuities under non-RT scheduling.
 class TrajectoryGenerator {
  public:
   static constexpr double NOMINAL_DT = 1.0 / 1000.0;
+
+  // How far a brake may take a joint past its range, rad.
+  static constexpr double BRAKE_RANGE_TOLERANCE = 1e-9;
+
+  // Whether `brake`, read every NOMINAL_DT and at its end, takes a joint more than BRAKE_RANGE_TOLERANCE past `range`.
+  static bool brake_leaves_range_by_points(const ruckig::Trajectory<7>& brake, const JointRange& range) {
+    std::array<double, 7> pos, vel, acc;
+    const double duration = brake.get_duration();
+    for (double t = NOMINAL_DT;; t += NOMINAL_DT) {
+      brake.at_time(std::min(t, duration), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i)
+        if (pos[i] > range.upper[i] + BRAKE_RANGE_TOLERANCE || pos[i] < range.lower[i] - BRAKE_RANGE_TOLERANCE)
+          return true;
+      if (t >= duration) return false;
+    }
+  }
+
+  // Whether each joint of `brake` stays inside `range` over all of its duration, by brake_position_extrema. A brake of
+  // more than one section returns false.
+  static bool brake_stays_inside(const ruckig::Trajectory<7>& brake, const JointRange& range) {
+    const auto sections = brake.get_profiles();
+    if (sections.size() != 1) return false;
+    for (size_t i = 0; i < 7; ++i) {
+      const auto [lowest, highest] = brake_position_extrema(sections[0][i], brake.get_duration());
+      if (lowest < range.lower[i] || highest > range.upper[i]) return false;
+    }
+    return true;
+  }
 
   explicit TrajectoryGenerator(double dynamics_factor, std::optional<JointRange> brake_range = std::nullopt)
       : brake_range_(brake_range) {
@@ -199,19 +263,16 @@ class TrajectoryGenerator {
   }
 
   // Whether `brake`, read every NOMINAL_DT and at its end, takes a joint past brake_range_, or farther past it than
-  // `start`. Ruckig's position extrema of a velocity brake are wrong, so the brake is read point by point.
+  // `start`. Ruckig's position extrema of a velocity brake are wrong, so the brake is read point by point, unless the
+  // extrema of its segments keep each joint inside.
   bool leaves_brake_range_(const ruckig::Trajectory<7>& brake, const std::array<double, 7>& start) const {
-    constexpr double kTolerance = 1e-9;  // rad
-    std::array<double, 7> pos, vel, acc;
-    const double duration = brake.get_duration();
-    for (double t = NOMINAL_DT;; t += NOMINAL_DT) {
-      brake.at_time(std::min(t, duration), pos, vel, acc);
-      for (size_t i = 0; i < 7; ++i)
-        if (pos[i] > std::max(brake_range_->upper[i], start[i]) + kTolerance ||
-            pos[i] < std::min(brake_range_->lower[i], start[i]) - kTolerance)
-          return true;
-      if (t >= duration) return false;
+    JointRange range;
+    for (size_t i = 0; i < 7; ++i) {
+      range.lower[i] = std::min(brake_range_->lower[i], start[i]);
+      range.upper[i] = std::max(brake_range_->upper[i], start[i]);
     }
+    if (brake_stays_inside(brake, range)) return false;
+    return brake_leaves_range_by_points(brake, range);
   }
 
   void play_(const ruckig::Trajectory<7>& next) {

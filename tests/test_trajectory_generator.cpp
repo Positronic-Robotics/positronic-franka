@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <functional>
 #include <random>
 #include <iostream>
@@ -281,6 +282,78 @@ void a_brake_inside_the_range_is_the_brake_of_all_joints_together() {
   }
 }
 
+// A random brake from a state near the FR3 joint range, at times past the velocity or the acceleration limit, or with
+// a velocity near 0, so that a joint can turn back within a segment.
+ruckig::Trajectory<7> random_brake(std::mt19937& rng, ruckig::Synchronization sync, std::array<double, 7>& start) {
+  std::uniform_real_distribution<> unit(0.0, 1.0);
+  ruckig::InputParameter<7> input;
+  input.control_interface = ruckig::ControlInterface::Velocity;
+  input.synchronization = sync;
+  const bool slow = unit(rng) < 0.5;
+  for (size_t i = 0; i < 7; ++i) {
+    const double span = FR3_RANGE.upper[i] - FR3_RANGE.lower[i];
+    const double speed = slow ? std::pow(unit(rng), 4) : unit(rng);
+    input.current_position[i] = FR3_RANGE.lower[i] - 0.05 * span + 1.1 * span * unit(rng);
+    input.current_velocity[i] = (unit(rng) < 0.5 ? -1.2 : 1.2) * speed * PANDA_BASE_VELOCITY_LIMITS[i];
+    input.current_acceleration[i] = (5.0 * unit(rng) - 2.5) * PANDA_BASE_ACCELERATION_LIMITS[i];
+    input.max_velocity[i] = PANDA_BASE_VELOCITY_LIMITS[i];
+    input.max_acceleration[i] = PANDA_BASE_ACCELERATION_LIMITS[i];
+    input.max_jerk[i] = PANDA_BASE_JERK_LIMITS[i];
+  }
+  start = input.current_position;
+  ruckig::Ruckig<7> otg{TrajectoryGenerator::NOMINAL_DT};
+  ruckig::Trajectory<7> brake;
+  if (otg.calculate(input, brake) < 0) brake = ruckig::Trajectory<7>();
+  return brake;
+}
+
+// brake_stays_inside holds a brake only when brake_leaves_range_by_points finds no point of it outside the range.
+void a_brake_inside_by_its_segments_has_no_point_outside_the_range() {
+  std::mt19937 rng(23);
+  const ruckig::Synchronization syncs[] = {ruckig::Synchronization::Time, ruckig::Synchronization::Phase,
+                                           ruckig::Synchronization::None};
+  const JointRange wide = {{-1e3, -1e3, -1e3, -1e3, -1e3, -1e3, -1e3}, {1e3, 1e3, 1e3, 1e3, 1e3, 1e3, 1e3}};
+  int planned = 0, inside = 0;
+  for (int k = 0; k < 1000; ++k) {
+    std::array<double, 7> start;
+    const ruckig::Trajectory<7> brake = random_brake(rng, syncs[k % 3], start);
+    if (!(brake.get_duration() > 0.0)) continue;
+    ++planned;
+    // The least and the most position of each joint at the points that brake_leaves_range_by_points reads.
+    std::array<double, 7> lowest, highest, pos, vel, acc;
+    lowest.fill(std::numeric_limits<double>::infinity());
+    highest.fill(-std::numeric_limits<double>::infinity());
+    for (double t = TrajectoryGenerator::NOMINAL_DT;; t += TrajectoryGenerator::NOMINAL_DT) {
+      brake.at_time(std::min(t, brake.get_duration()), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i) {
+        lowest[i] = std::min(lowest[i], pos[i]);
+        highest[i] = std::max(highest[i], pos[i]);
+      }
+      if (t >= brake.get_duration()) break;
+    }
+    for (size_t i = 0; i < 7; ++i) {
+      JointRange below = wide, above = wide;
+      below.upper[i] = highest[i] - 2 * TrajectoryGenerator::BRAKE_RANGE_TOLERANCE;
+      above.lower[i] = lowest[i] + 2 * TrajectoryGenerator::BRAKE_RANGE_TOLERANCE;
+      check(TrajectoryGenerator::brake_leaves_range_by_points(brake, below) &&
+                TrajectoryGenerator::brake_leaves_range_by_points(brake, above),
+            "the points of a brake stay inside a range just inside them");
+      check(!TrajectoryGenerator::brake_stays_inside(brake, below) &&
+                !TrajectoryGenerator::brake_stays_inside(brake, above),
+            "a brake stays inside a range by its segments, and a point of joint " + std::to_string(i) +
+                " leaves it, at brake " + std::to_string(k));
+    }
+    JointRange holding;
+    for (size_t i = 0; i < 7; ++i) {
+      holding.lower[i] = std::min(lowest[i], start[i]) - 1e-3;
+      holding.upper[i] = std::max(highest[i], start[i]) + 1e-3;
+    }
+    inside += TrajectoryGenerator::brake_stays_inside(brake, holding) ? 1 : 0;
+  }
+  check(planned > 800 && inside == planned, std::to_string(inside) + " of " + std::to_string(planned) +
+                                                 " brakes stay inside a range 1 mrad past their start and points");
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +373,8 @@ int main() {
       {"a_brake_keeps_each_joint_inside_the_joint_range", a_brake_keeps_each_joint_inside_the_joint_range},
       {"a_brake_inside_the_range_is_the_brake_of_all_joints_together",
        a_brake_inside_the_range_is_the_brake_of_all_joints_together},
+      {"a_brake_inside_by_its_segments_has_no_point_outside_the_range",
+       a_brake_inside_by_its_segments_has_no_point_outside_the_range},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
