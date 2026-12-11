@@ -43,15 +43,6 @@ void count_allocation() {
   if (counted_thread) heap_allocations.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Leaves out the allocations of this thread while it lives.
-class NotCounted {
- public:
-  NotCounted() { counted_thread = false; }
-  ~NotCounted() { counted_thread = true; }
-  NotCounted(const NotCounted&) = delete;
-  NotCounted& operator=(const NotCounted&) = delete;
-};
-
 }  // namespace
 
 extern "C" void* malloc(std::size_t size) noexcept {
@@ -648,6 +639,15 @@ void a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget() 
   check(least_to_floor >= -positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE,
         "the arm passes a floor by " + std::to_string(-least_to_floor) + " m at a tick");
 }
+
+// Leaves out the allocations of this thread while it lives.
+class NotCounted {
+ public:
+  NotCounted() { counted_thread = false; }
+  ~NotCounted() { counted_thread = true; }
+  NotCounted(const NotCounted&) = delete;
+  NotCounted& operator=(const NotCounted&) = delete;
+};
 
 // The recorded teleop stream under the box and the self-collision clip: after the first ticks of the loop, a tick of
 // the position loop takes no heap memory. The clip of each target runs on the caller's thread, so the count leaves it
