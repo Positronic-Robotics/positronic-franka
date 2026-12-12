@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <shared_kinematics/shared_kinematics.hpp>
@@ -29,15 +30,17 @@ constexpr int PLAN_CHECK_BRAKES = 4;
 
 // Where the plan check finds a bounded part past its floor at a side, or two links closer than the clearance.
 struct PlanPass {
-  // The side, or SELF_COLLISION_KEY.
-  std::string side;
+  // The side, or SELF_COLLISION_KEY. It views a name in the storage of the check that found it, valid until the next
+  // start or step of that check, or its end. brakes_at keeps it valid.
+  std::string_view side;
   // Whether it is on a brake from a point of the plan, not at a point of the plan.
   bool on_a_brake = false;
 };
 
 // The check of the playing plan against the sides and the self pairs of a guard: its points, and the path of a brake
 // from each of them. The floor of each check is its floor, or its value where the check started when that is
-// less, less the path tolerance.
+// less, less the path tolerance. Its calls keep their work in the check, so a call after the first with the same
+// guard takes no heap memory.
 class PlanCheck {
  public:
   // Starts the check of the plan that `traj` plays now, from where it is, and checks its first points and brakes.
@@ -45,8 +48,9 @@ class PlanCheck {
     plan_ = traj.plan_number();
     next_point_ = traj.elapsed();
     next_brake_ = traj.elapsed();
-    start_ = distances_at_(guard, traj.position_at(next_point_));
-    floors_ = floors_of_(guard, start_);
+    distances_at_(guard, traj.position_at(next_point_), start_);
+    floors_of_(guard, start_);
+    values_.reserve(floors_.size());
     std::optional<PlanPass> pass;
     for (int i = 0; i < PLAN_CHECK_SAMPLES && !pass && next_point_ < traj.duration(); ++i)
       pass = check_next_point_(guard, traj);
@@ -73,67 +77,76 @@ class PlanCheck {
   // Whether the loop brakes at `pass`. On a brake from a later point, it keeps the plan only when a brake now passes a
   // floor too. A brake now that the planner refuses brakes, so the loop stops with an error.
   template <typename Trajectory>
-  bool brakes_at(const PlanPass& pass, const shared_kinematics::Guard& guard, const Trajectory& traj) const {
+  bool brakes_at(const PlanPass& pass, const shared_kinematics::Guard& guard, const Trajectory& traj) {
     if (!pass.on_a_brake) return true;
-    const std::optional<std::vector<std::array<double, 7>>> poses =
-        traj.brake_poses_at(traj.elapsed(), PLAN_CHECK_SPACING_S);
-    return !poses || !floor_passed_on_(guard, *poses);
+    const BrakeCheck now = check_brake_(guard, traj, traj.elapsed());
+    return !now.planned || !now.side;
   }
 
  private:
+  // What the check of the path of a brake finds: whether the planner gave the brake, and the side of the first pose
+  // past a floor.
+  struct BrakeCheck {
+    bool planned = true;
+    std::optional<std::string_view> side;
+  };
+
   // Checks the path of a brake from the next point after the brake last checked, and not before where the plan is now.
   std::optional<PlanPass> check_next_brake_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_brake_ = std::min(std::max(next_brake_, traj.elapsed()) + PLAN_CHECK_SPACING_S, traj.duration());
-    const std::optional<std::vector<std::array<double, 7>>> poses =
-        traj.brake_poses_at(next_brake_, PLAN_CHECK_SPACING_S);
-    if (!poses) return PlanPass{nearest_floor_(guard, distances_at_(guard, traj.position_at(next_brake_))), false};
-    if (std::optional<std::string> side = floor_passed_on_(guard, *poses)) return PlanPass{*side, true};
+    const BrakeCheck brake = check_brake_(guard, traj, next_brake_);
+    if (!brake.planned) {
+      distances_at_(guard, traj.position_at(next_brake_), rows_);
+      return PlanPass{nearest_floor_(guard, rows_), false};
+    }
+    if (brake.side) return PlanPass{*brake.side, true};
     return std::nullopt;
   }
 
-  // The pass at the first pose of `poses` past a floor. A check changes by at most the rate bounds of the guard times
-  // the joint change. A pose is clear, and the check does not read it, when it is nearer to the last read pose than
-  // the least margin of that pose allows.
-  std::optional<std::string> floor_passed_on_(const shared_kinematics::Guard& guard,
-                                              const std::vector<std::array<double, 7>>& poses) const {
+  // The check of the poses of a brake from `t`, up to the first past a floor. A check changes by at most the rate
+  // bounds of the guard times the joint change. A pose is clear, and the check does not read it, when it is nearer to
+  // the last read pose than the least margin of that pose allows.
+  template <typename Trajectory>
+  BrakeCheck check_brake_(const shared_kinematics::Guard& guard, const Trajectory& traj, double t) {
     const Vector7d rate = guard.self_rate_bounds().cwiseMax(guard.plane_rate_bounds());
     std::optional<Vector7d> read;
     double margin = 0.0;
-    for (const std::array<double, 7>& pose : poses) {
+    BrakeCheck out;
+    out.planned = traj.for_each_brake_pose(t, PLAN_CHECK_SPACING_S, [&](const std::array<double, 7>& pose) {
       const Vector7d q = Eigen::Map<const Vector7d>(pose.data());
-      if (read && rate.dot((q - *read).cwiseAbs()) < margin) continue;
-      const std::vector<double> values = guard.check_values(q);
-      if (std::optional<std::string> side = floor_passed_(values)) return side;
+      if (read && rate.dot((q - *read).cwiseAbs()) < margin) return true;
+      guard.check_values(q, scratch_, values_);
+      out.side = floor_passed_(values_);
+      if (out.side) return false;
       read = q;
-      margin = least_margin_(values);
-    }
-    return std::nullopt;
+      margin = least_margin_(values_);
+      return true;
+    });
+    return out;
   }
 
   std::optional<PlanPass> check_next_point_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_point_ = std::min(next_point_ + PLAN_CHECK_SPACING_S, traj.duration());
     const std::array<double, 7> point = traj.position_at(next_point_);
-    if (std::optional<std::string> side = floor_passed_(guard.check_values(Eigen::Map<const Vector7d>(point.data()))))
-      return PlanPass{*side, false};
+    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_);
+    if (std::optional<std::string_view> side = floor_passed_(values_)) return PlanPass{*side, false};
     return std::nullopt;
   }
 
   // The floor of each check of `start`, in the order of Guard::check_values: its floor, or its value at `start` when
   // that is less, less the path tolerance.
-  static std::vector<double> floors_of_(const shared_kinematics::Guard& guard,
-                                        const shared_kinematics::Distances& start) {
+  void floors_of_(const shared_kinematics::Guard& guard, const shared_kinematics::Distances& start) {
     const double tolerance = guard.params().path_tolerance;
-    std::vector<double> floors;
+    floors_.clear();
     for (std::size_t k = 0; k < start.pairs.size(); ++k)
-      floors.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start.pairs[k].clearance) - tolerance);
+      floors_.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start.pairs[k].clearance) - tolerance);
     for (const shared_kinematics::PlaneDistance& row : start.planes)
-      floors.push_back(std::min(row.floor, row.distance) - tolerance);
-    return floors;
+      floors_.push_back(std::min(row.floor, row.distance) - tolerance);
   }
 
   // The side of the first plane check of `values` past its floor, else SELF_COLLISION_KEY for a self pair past its
   // floor. The check reads values with no gradient, because the brakes of a fast plan hold tens of poses.
-  std::optional<std::string> floor_passed_(const std::vector<double>& values) const {
+  std::optional<std::string_view> floor_passed_(const std::vector<double>& values) const {
     const std::size_t pairs = start_.pairs.size();
     for (std::size_t k = 0; k < start_.planes.size(); ++k)
       if (values[pairs + k] < floors_[pairs + k]) return start_.planes[k].side;
@@ -149,8 +162,9 @@ class PlanCheck {
     return least;
   }
 
-  static std::string nearest_floor_(const shared_kinematics::Guard& guard, const shared_kinematics::Distances& rows) {
-    std::string nearest = SELF_COLLISION_KEY;
+  static std::string_view nearest_floor_(const shared_kinematics::Guard& guard,
+                                         const shared_kinematics::Distances& rows) {
+    std::string_view nearest = SELF_COLLISION_KEY;
     double least = std::numeric_limits<double>::infinity();
     for (const shared_kinematics::PlaneDistance& row : rows.planes)
       if (row.distance - row.floor < least) {
@@ -167,9 +181,9 @@ class PlanCheck {
     return nearest;
   }
 
-  static shared_kinematics::Distances distances_at_(const shared_kinematics::Guard& guard,
-                                                    const std::array<double, 7>& q) {
-    return guard.distances(Eigen::Map<const Vector7d>(q.data()));
+  void distances_at_(const shared_kinematics::Guard& guard, const std::array<double, 7>& q,
+                     shared_kinematics::Distances& out) {
+    guard.distances(Eigen::Map<const Vector7d>(q.data()), scratch_, out);
   }
 
   std::uint64_t plan_ = 0;
@@ -177,12 +191,17 @@ class PlanCheck {
   double next_brake_ = 0.0;
   shared_kinematics::Distances start_;
   std::vector<double> floors_;
+  // The work storage of the calls.
+  shared_kinematics::Guard::Scratch scratch_;
+  shared_kinematics::Distances rows_;
+  std::vector<double> values_;
 };
 
 // The check of a straight joint move against the self pairs of a guard, as the clip checks them: at points close
 // enough that a pair falls at most the path tolerance below its floor between two of them, and at least the least
 // samples of the guard. The torque loop checks PLAN_CHECK_SAMPLES points at each tick, and moves its reference only on
-// the checked part of the move. The speed scale of the box keeps the reference off the sides.
+// the checked part of the move. The speed scale of the box keeps the reference off the sides. Its calls keep their
+// work in the check, so a call after the first with the same guard takes no heap memory.
 class LineCheck {
  public:
   // Starts the check of the move from `from` to `to`.
@@ -194,19 +213,29 @@ class LineCheck {
                         static_cast<int>(std::ceil(change / (2 * guard.params().path_tolerance))));
     checked_ = 0;
     end_ = samples_;
-    start_ = guard.distances(from).pairs;
+    guard.check_values(from, scratch_, start_);
+    values_.reserve(start_.size());
+  }
+
+  // Ends the check, and keeps its storage for the next.
+  void clear() {
+    samples_ = 0;
+    checked_ = 0;
+    end_ = 0;
   }
 
   // Whether points of the move are left to check.
   bool pending() const { return checked_ < end_; }
 
   // Checks the next points of the move, up to `count`. Returns whether a point brings two links closer than the
-  // clearance, or than at the start when that is less; the move then ends at the point before it.
+  // clearance, or than at the start when that is less; the move then ends at the point before it. The self pairs come
+  // first in Guard::check_values.
   bool step(const shared_kinematics::Guard& guard, int count) {
+    const int pairs = static_cast<int>(guard.model().self.pairs.size());
     for (int i = 0; i < count && pending(); ++i) {
-      const std::vector<shared_kinematics::PairDistance> pairs = guard.distances(point_(checked_ + 1)).pairs;
-      for (std::size_t k = 0; k < pairs.size(); ++k)
-        if (pairs[k].clearance < std::min(guard.self_pair_limit(static_cast<int>(k)), start_[k].clearance)) {
+      guard.check_values(point_(checked_ + 1), scratch_, values_);
+      for (int k = 0; k < pairs; ++k)
+        if (values_[k] < std::min(guard.self_pair_limit(k), start_[k])) {
           end_ = checked_;
           return true;
         }
@@ -236,24 +265,36 @@ class LineCheck {
   int samples_ = 0;
   int checked_ = 0;
   int end_ = 0;
-  std::vector<shared_kinematics::PairDistance> start_;
+  // The value of each check at the start of the move, in the order of Guard::check_values.
+  std::vector<double> start_;
+  // The work storage of the calls.
+  shared_kinematics::Guard::Scratch scratch_;
+  std::vector<double> values_;
 };
 
 // Near a side the position loop plays its plan at a velocity scale of 1, 1/2, 1/4 and so on, down to this one.
 constexpr double LEAST_VELOCITY_SCALE = 1.0 / 64.0;
 
-// A velocity scale for the playing plan, and the side that set it when it is lower than the scale in force.
+// A velocity scale for the playing plan, and the side that set it when it is lower than the scale in force. The side
+// views a name of the sides of the box.
 struct VelocityStep {
   double scale = 1.0;
-  std::optional<std::string> slowest;
+  std::optional<std::string_view> slowest;
 };
+
+// The side of `box` that set `bound`, or none when no side set it.
+inline std::optional<std::string_view> side_of(const shared_kinematics::Guard& box,
+                                               const shared_kinematics::ScaleBound& bound) {
+  if (!bound.slowest || bound.slowest->kind != shared_kinematics::Slowest::Kind::kSide) return std::nullopt;
+  return box.planes()[bound.slowest->index].name;
+}
 
 // The velocity scale for the next tick of `traj` near the sides of `box`, in steps of a factor 2 so that the plan
 // changes only on a step. It steps down, to LEAST_VELOCITY_SCALE at the least, when a bounded part moves toward a side
 // faster than the approach gain times its distance to the floor, and steps up when four times the scale keeps every
-// part within that speed.
-inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, const TrajectoryGenerator& traj,
-                                       double dt) {
+// part within that speed. It works in `scratch`.
+inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, const TrajectoryGenerator& traj, double dt,
+                                       shared_kinematics::Guard::Scratch& scratch) {
   const double scale = traj.velocity_scale();
   if (!traj.active()) return {scale, std::nullopt};
   const Vector7d q = Eigen::Map<const Vector7d>(traj.position().data());
@@ -262,15 +303,18 @@ inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, cons
   double share = 0.0;
   for (int j = 0; j < 7; ++j) share = std::max(share, std::abs(v[j]) / traj.velocity_limit()[j]);
   if (!(share > 0.0)) return {scale, std::nullopt};
-  const shared_kinematics::ScaleResult now = box.speed_scale(q, v * dt, dt);
+  const Vector7d tick_step = v * dt;
+  const shared_kinematics::ScaleBound now = box.speed_scale(q, tick_step, dt, scratch);
   if (now.s < 1.0) {
     double step = scale;
     while (step > LEAST_VELOCITY_SCALE && step > share * now.s) step /= 2.0;
-    return step < scale ? VelocityStep{step, now.slowest} : VelocityStep{scale, std::nullopt};
+    if (!(step < scale)) return {scale, std::nullopt};
+    return {step, side_of(box, now)};
   }
   if (scale < 1.0) {
     const double up = std::min(1.0, 2.0 * scale);
-    if (!(box.speed_scale(q, v * (2.0 * up / share) * dt, dt).s < 1.0)) return {up, std::nullopt};
+    const Vector7d up_step = v * (2.0 * up / share) * dt;
+    if (!(box.speed_scale(q, up_step, dt, scratch).s < 1.0)) return {up, std::nullopt};
   }
   return {scale, std::nullopt};
 }
@@ -278,8 +322,9 @@ inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, cons
 // Brakes `traj` before `side`. A brake that the planner refuses leaves the arm on a plan past the side, so it raises
 // std::runtime_error, which stops the control loop.
 template <typename Trajectory>
-void brake_before(Trajectory& traj, const std::string& side) {
-  if (!traj.brake_to_rest()) throw std::runtime_error("the trajectory planner refused the brake before side " + side);
+void brake_before(Trajectory& traj, std::string_view side) {
+  if (!traj.brake_to_rest())
+    throw std::runtime_error("the trajectory planner refused the brake before side " + std::string(side));
 }
 
 }  // namespace positronic_franka

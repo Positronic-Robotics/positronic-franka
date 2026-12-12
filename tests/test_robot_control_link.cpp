@@ -26,29 +26,41 @@
 #include "fr3_with_gripper.hpp"
 #include "robot.hpp"
 
+// The glibc allocator. The wrappers below count each heap allocation, from operator new and from Eigen, so that a test
+// can count what the control thread allocates.
+extern "C" void* __libc_malloc(std::size_t);
+extern "C" void* __libc_calloc(std::size_t, std::size_t);
+extern "C" void* __libc_realloc(void*, std::size_t);
+extern "C" void* __libc_memalign(std::size_t, std::size_t);
+
 namespace {
 
-// Each operator new of the process, so that a test can count what the control thread allocates.
-std::atomic<std::uint64_t> operator_news{0};
+std::atomic<std::uint64_t> heap_allocations{0};
+// False on a thread whose allocations a test leaves out, such as the caller of set_target_joints.
+thread_local bool counted_thread = true;
+
+void count_allocation() {
+  if (counted_thread) heap_allocations.fetch_add(1, std::memory_order_relaxed);
+}
 
 }  // namespace
 
-void* operator new(std::size_t size) {
-  operator_news.fetch_add(1, std::memory_order_relaxed);
-  if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
-  throw std::bad_alloc();
+extern "C" void* malloc(std::size_t size) noexcept {
+  count_allocation();
+  return __libc_malloc(size);
 }
-void* operator new(std::size_t size, std::align_val_t align) {
-  operator_news.fetch_add(1, std::memory_order_relaxed);
-  const auto alignment = static_cast<std::size_t>(align);
-  if (void* p = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment)) return p;
-  throw std::bad_alloc();
+extern "C" void* calloc(std::size_t count, std::size_t size) noexcept {
+  count_allocation();
+  return __libc_calloc(count, size);
 }
-// Not inlined: GCC reads an inlined free() of memory from operator new as a mismatch (-Wmismatched-new-delete).
-[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
-[[gnu::noinline]] void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-[[gnu::noinline]] void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-[[gnu::noinline]] void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+extern "C" void* realloc(void* p, std::size_t size) noexcept {
+  count_allocation();
+  return __libc_realloc(p, size);
+}
+extern "C" void* aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
+  count_allocation();
+  return __libc_memalign(alignment, size);
+}
 
 namespace {
 
@@ -628,6 +640,48 @@ void a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget() 
         "the arm passes a floor by " + std::to_string(-least_to_floor) + " m at a tick");
 }
 
+// Leaves out the allocations of this thread while it lives.
+class NotCounted {
+ public:
+  NotCounted() { counted_thread = false; }
+  ~NotCounted() { counted_thread = true; }
+  NotCounted(const NotCounted&) = delete;
+  NotCounted& operator=(const NotCounted&) = delete;
+};
+
+// The recorded teleop stream under the box and the self-collision clip: after the first ticks of the loop, a tick of
+// the position loop takes no heap memory. The clip of each target runs on the caller's thread, so the count leaves it
+// out.
+void a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_first_tick() {
+  const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -0.065, 0.0, -0.005},
+                                {"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.90, 0.0, -0.005}});
+  const std::vector<TimedTarget> targets = teleop_joint_targets();
+  link().reset();
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  std::array<double, 7> start{};
+  for (int i = 0; i < 7; ++i) start[i] = targets.front().q(i);
+  link().place(start);
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 0.2, InternalImpedance{}, 10.0, bounds, true,
+              fr3_with_gripper_bounded_and_in_the_self_pairs());
+  robot.set_target_joints(targets.front().q);
+  check(wait_until([&] { return robot.state().time > 0.0; }), "the position loop does not tick");
+  link().tick_by_hand();
+  const std::uint64_t before = heap_allocations.load();
+  int tick = 0;
+  for (std::size_t i = 1; i < targets.size(); ++i) {
+    {
+      const NotCounted caller;
+      robot.set_target_joints(targets[i].q);
+    }
+    for (; tick < targets[i].ms; ++tick) link().tick(1);
+  }
+  const std::uint64_t made = heap_allocations.load() - before;
+  link().tick_freely();
+  robot.stop();
+  check(tick > 9000, "the stream plays " + std::to_string(tick) + " ticks");
+  check(made == 0, std::to_string(tick) + " ticks of the stream make " + std::to_string(made) + " allocations");
+}
+
 // A move toward `first`, then after `ticks` a move toward `second`, on the hand-ticked fake, with `bounds` and the
 // self-collision clip when `clip_self`.
 struct Retarget {
@@ -864,16 +918,16 @@ void with_no_bounds_the_torque_loop_moves_the_reference_at_its_joint_cap() {
   robot.stop();
 }
 
-// With no bounds, a tick of the loop of `mode` takes no memory through operator new, so it never waits on the allocator.
+// With no bounds, a tick of the loop of `mode` takes no heap memory, so it never waits on the allocator.
 void check_a_tick_with_no_bounds_allocates_nothing(const positronic_franka::ControlMode& mode, const std::string& loop) {
   Robot robot = make_bounded_robot(std::nullopt, mode, false, 10.0);
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.0));
   check(wait_until([&] { return robot.state().time > 0.0; }), "the " + loop + " loop does not tick");
   link().tick_by_hand();
   const double start_s = robot.state().time;
-  const std::uint64_t before = operator_news.load();
+  const std::uint64_t before = heap_allocations.load();
   link().tick(200);
-  const std::uint64_t made = operator_news.load() - before;
+  const std::uint64_t made = heap_allocations.load() - before;
   const double ticked_s = robot.state().time - start_s;
   const GoalStatus status = robot.goal().status;
   link().tick_freely();
@@ -889,6 +943,35 @@ void with_no_bounds_a_tick_of_the_position_loop_allocates_nothing() {
 
 void with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing() {
   check_a_tick_with_no_bounds_allocates_nothing(SoftwareImpedance{}, "torque");
+}
+
+// With a front wall, a tick of the loop of `mode` after its first takes no heap memory, on a move that slows at the
+// wall and stops before it.
+void check_a_tick_with_bounds_allocates_nothing(const positronic_franka::ControlMode& mode, const std::string& loop) {
+  Robot robot = make_bounded_robot(a_front_wall(), mode, false, 10.0);
+  const Vector7d start = current_q(robot);
+  robot.set_target_joints(start);
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the hold at the start does not end");
+  link().tick_by_hand();
+  robot.set_target_joints(leaning_forward(start));
+  link().tick(1);
+  const std::uint64_t before = heap_allocations.load();
+  link().tick(2000);
+  const std::uint64_t made = heap_allocations.load() - before;
+  const auto st = robot.state();
+  link().tick_freely();
+  robot.stop();
+  check(st.guard.slowed_ticks.count("front") && st.guard.slowed_ticks.at("front") > 0,
+        "the " + loop + " loop does not slow at the wall");
+  check(made == 0, "2000 ticks of the " + loop + " loop with bounds make " + std::to_string(made) + " allocations");
+}
+
+void with_bounds_a_tick_of_the_position_loop_allocates_nothing() {
+  check_a_tick_with_bounds_allocates_nothing(InternalImpedance{}, "position");
+}
+
+void with_bounds_a_tick_of_the_torque_loop_allocates_nothing() {
+  check_a_tick_with_bounds_allocates_nothing(SoftwareImpedance{}, "torque");
 }
 
 // The state keeps, per side, the deepest pass of a part past its floor at the measured joints.
@@ -1039,6 +1122,10 @@ int main() {
        with_no_bounds_a_tick_of_the_position_loop_allocates_nothing},
       {"with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing",
        with_no_bounds_a_tick_of_the_torque_loop_allocates_nothing},
+      {"with_bounds_a_tick_of_the_position_loop_allocates_nothing",
+       with_bounds_a_tick_of_the_position_loop_allocates_nothing},
+      {"with_bounds_a_tick_of_the_torque_loop_allocates_nothing",
+       with_bounds_a_tick_of_the_torque_loop_allocates_nothing},
       {"the_state_keeps_the_deepest_pass_past_a_floor", the_state_keeps_the_deepest_pass_past_a_floor},
       {"the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster",
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
@@ -1046,6 +1133,8 @@ int main() {
        a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge},
       {"a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget",
        a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget},
+      {"a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_first_tick",
+       a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_first_tick},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

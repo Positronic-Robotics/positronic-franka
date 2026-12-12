@@ -8,8 +8,8 @@
 #include <limits>
 #include <optional>
 #include <tuple>
-#include <vector>
 #include <utility>
+#include <vector>
 
 #include <ruckig/ruckig.hpp>
 
@@ -215,21 +215,36 @@ class TrajectoryGenerator {
   // The poses of a brake from the plan `t` seconds after it was planned: `spacing` seconds apart, and where it comes to
   // rest. Empty when the planner refuses it.
   std::optional<std::vector<std::array<double, 7>>> brake_poses_at(double t, double spacing) const {
-    if (!planned_) return std::vector<std::array<double, 7>>{input_.current_position};
+    std::vector<std::array<double, 7>> poses;
+    const auto keep = [&poses](const std::array<double, 7>& pose) {
+      poses.push_back(pose);
+      return true;
+    };
+    if (!for_each_brake_pose(t, spacing, keep)) return std::nullopt;
+    return poses;
+  }
+
+  // Gives each pose of brake_poses_at, in order, to `visit` until it returns false, and keeps none of them. Returns
+  // false when the planner refuses the brake.
+  template <typename Visit>
+  bool for_each_brake_pose(double t, double spacing, Visit&& visit) const {
+    if (!planned_) {
+      visit(input_.current_position);
+      return true;
+    }
     ruckig::InputParameter<7> brake_input = input_;
     trajectory_.at_time(std::clamp(t, 0.0, duration_), brake_input.current_position, brake_input.current_velocity,
                         brake_input.current_acceleration);
     ruckig::Trajectory<7> brake;
-    if (!plan_brake_(brake_input, brake)) return std::nullopt;
-    std::vector<std::array<double, 7>> poses;
+    if (!plan_brake_(brake_input, brake)) return false;
     std::array<double, 7> pos, vel, acc;
     for (double s = spacing; s < brake.get_duration(); s += spacing) {
       brake.at_time(s, pos, vel, acc);
-      poses.push_back(pos);
+      if (!visit(std::as_const(pos))) return true;
     }
     brake.at_time(brake.get_duration(), pos, vel, acc);
-    poses.push_back(pos);
-    return poses;
+    visit(std::as_const(pos));
+    return true;
   }
 
   // Counts the plans; each accepted plan or brake gets the next number.

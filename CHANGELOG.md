@@ -6,6 +6,13 @@
 - A control tick copies the robot state into storage that the `Robot` keeps. It no longer allocates a new state on
   the heap at each tick. With no workspace bounds and no clip, a tick of either loop makes no heap allocation.
   `state()` returns the same values as before.
+- With workspace bounds on, a control tick makes no heap allocation after the first tick of a loop. This holds in the
+  position loop, the torque loop, and a teleop stream under the box and the self-collision clip. The loop keeps its
+  guard work storage and its check values in buffers that it reuses. The guard counts keep one counter per side, made
+  when the bounds are set. The plan check reads the brake poses one at a time. The motion is the same as before.
+- `shared_kinematics.ref` names a commit of shared-kinematics whose `Guard` calls take a work storage that the caller
+  keeps and take no heap memory. That commit is on a branch. The ref must name a commit on the main branch of
+  shared-kinematics before a release of this driver.
 
 ## [0.12.9] - 2026-12-11
 
