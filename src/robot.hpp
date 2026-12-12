@@ -241,6 +241,8 @@ struct State {
   double time = 0.0;
   int error = 0;
   std::string error_message;
+  // A reflex can leave the arm in Reflex with no error flag. The arm then refuses every move until a recovery.
+  franka::RobotMode robot_mode = franka::RobotMode::kOther;
   // External wrench (force, torque) on end-effector frame expressed in K frame.
   Vector6d end_effector_wrench = Vector6d::Zero();
   // The hash of the workspace bounds in force; empty when no bounds are set.
@@ -309,6 +311,7 @@ class Robot {
     if (st.error) {
       st.error_message = static_cast<std::string>(rs.current_errors);
     }
+    st.robot_mode = rs.robot_mode;
     // NOTE: This relies on the fact that we don't configure EE_T_K frame.
     st.end_effector_wrench = Eigen::Map<const Vector6d>(rs.K_F_ext_hat_K.data());
     {

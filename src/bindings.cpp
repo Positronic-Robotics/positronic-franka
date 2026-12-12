@@ -18,6 +18,15 @@ PYBIND11_MODULE(_franka, m) {
       .value("Ignore", franka::RealtimeConfig::kIgnore)
       .export_values();
 
+  py::enum_<franka::RobotMode>(m, "RobotMode", "The mode of the arm, as libfranka reads it")
+      .value("Other", franka::RobotMode::kOther)
+      .value("Idle", franka::RobotMode::kIdle)
+      .value("Move", franka::RobotMode::kMove)
+      .value("Guiding", franka::RobotMode::kGuiding)
+      .value("Reflex", franka::RobotMode::kReflex, "A reflex stopped the arm. It refuses every move until a recovery")
+      .value("UserStopped", franka::RobotMode::kUserStopped)
+      .value("AutomaticErrorRecovery", franka::RobotMode::kAutomaticErrorRecovery);
+
   py::class_<positronic_franka::InternalImpedance>(m, "InternalImpedance",
       "Robot's built-in joint impedance controller fed by Ruckig-shaped joint position references. "
       "k_theta is the joint stiffness (7,), strictly positive, default factory-stiff; damping is "
@@ -179,6 +188,10 @@ PYBIND11_MODULE(_franka, m) {
           [](const positronic_franka::State& s) { return s.error_message; },
           "String representation of current error flags, e.g. '[cartesian_reflex]', and the lost control link")
       .def_property_readonly(
+          "robot_mode",
+          [](const positronic_franka::State& s) { return s.robot_mode; },
+          "The mode of the arm (RobotMode). Reflex can hold with error 0")
+      .def_property_readonly(
           "ee_wrench",
           [](const positronic_franka::State& s) { return s.end_effector_wrench; },
           "External wrench on stiffness frame (Fx,Fy,Fz,Mx,My,Mz)")
@@ -255,7 +268,7 @@ PYBIND11_MODULE(_franka, m) {
                              "Active control mode (InternalImpedance | SoftwareImpedance)")
       .def("state", &positronic_franka::Robot::state,
            "State snapshot from one control tick: measured q/dq/tau_J, tracked reference q_d, commanded "
-           "tau_J_d, flange pose, time, errors, wrench")
+           "tau_J_d, flange pose, time, errors, mode, wrench")
       .def(
           "forward_kinematics",
           [](positronic_franka::Robot& r, const positronic_franka::Vector7d& q) {
