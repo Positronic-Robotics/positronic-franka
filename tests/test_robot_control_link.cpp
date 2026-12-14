@@ -233,6 +233,28 @@ void a_repeated_target_after_arrival_is_reached_again() {
   robot.stop();
 }
 
+void a_state_read_carries_the_mode_of_the_arm() {
+  Robot robot = make_robot();
+  check(robot.state().robot_mode == franka::RobotMode::kIdle, "an arm at rest reads Idle");
+  link().set_mode(franka::RobotMode::kReflex);
+  check(robot.state().robot_mode == franka::RobotMode::kReflex, "an arm in a reflex reads Reflex");
+}
+
+void a_state_read_during_a_move_carries_the_mode_of_the_control_tick() {
+  Robot robot = make_robot();
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.5));
+  check(wait_until([&] { return robot.state().robot_mode == franka::RobotMode::kMove; }), "a moving arm reads Move");
+  robot.stop();
+  check(robot.state().robot_mode == franka::RobotMode::kIdle, "a stopped arm reads Idle");
+}
+
+void a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left() {
+  Robot robot = make_robot();
+  link().set_mode(franka::RobotMode::kReflex);
+  robot.recover_from_errors();
+  check(robot.state().robot_mode == franka::RobotMode::kIdle, "a recovered arm reads Idle");
+}
+
 Robot make_bounded_robot(const std::optional<WorkspaceBounds>& bounds,
                          const positronic_franka::ControlMode& mode = InternalImpedance{}, bool clip_self = false,
                          double timeout_s = TIMEOUT_S) {
@@ -1079,6 +1101,11 @@ int main() {
        a_loop_that_resumes_after_state_reported_the_stall_brakes},
       {"a_longer_timeout_does_not_flag_a_shorter_stall", a_longer_timeout_does_not_flag_a_shorter_stall},
       {"a_repeated_target_after_arrival_is_reached_again", a_repeated_target_after_arrival_is_reached_again},
+      {"a_state_read_carries_the_mode_of_the_arm", a_state_read_carries_the_mode_of_the_arm},
+      {"a_state_read_during_a_move_carries_the_mode_of_the_control_tick",
+       a_state_read_during_a_move_carries_the_mode_of_the_control_tick},
+      {"a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left",
+       a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left},
       {"the_fake_fr3_kinematics_give_the_fr3_flange_and_its_zero_jacobian",
        the_fake_fr3_kinematics_give_the_fr3_flange_and_its_zero_jacobian},
       {"a_reset_gives_the_fake_its_constant_jacobian_again", a_reset_gives_the_fake_its_constant_jacobian_again},

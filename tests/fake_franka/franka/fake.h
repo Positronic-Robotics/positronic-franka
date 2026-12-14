@@ -23,6 +23,7 @@ namespace franka {
 
 enum class RealtimeConfig { kEnforce, kIgnore };
 enum class Frame { kJoint1, kFlange, kEndEffector, kStiffness };
+enum class RobotMode { kOther, kIdle, kMove, kGuiding, kReflex, kUserStopped, kAutomaticErrorRecovery };
 
 class Duration {
  public:
@@ -58,6 +59,7 @@ struct RobotState {
   std::array<double, 6> K_F_ext_hat_K{};
   Duration time;
   Errors current_errors;
+  RobotMode robot_mode = RobotMode::kIdle;
 };
 
 struct Finishable {
@@ -181,6 +183,11 @@ class Link {
     kinematics_setting().store(kinematics);
     follow_kinematics_();
   }
+  // Puts the arm in `mode`, as a reflex does, until a control call, a recovery or the next reset.
+  void set_mode(RobotMode mode) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.robot_mode = mode;
+  }
   // Moves the joints at `dq` with no control call, as a hand guiding the arm does.
   void guide(const std::array<double, 7>& dq) {
     std::lock_guard<std::mutex> lk(mutex_);
@@ -281,18 +288,21 @@ class Link {
   }
 
  private:
-  // Marks the control call for tick(), also when the callback throws.
+  // Marks the control call for tick(), and puts the arm in Move for the call and in Idle after it, also when the
+  // callback throws.
   class InControl {
    public:
     explicit InControl(Link& link) : link_(link) {
       std::lock_guard<std::mutex> lk(link_.mutex_);
       link_.in_control_ = true;
+      link_.state_.robot_mode = RobotMode::kMove;
     }
     ~InControl() {
       {
         std::lock_guard<std::mutex> lk(link_.mutex_);
         link_.in_control_ = false;
         link_.in_callback_ = false;
+        link_.state_.robot_mode = RobotMode::kIdle;
       }
       link_.cv_.notify_all();
     }
@@ -352,7 +362,7 @@ class Robot {
     fake::link().run<Torques>(callback);
   }
   void setJointImpedance(const std::array<double, 7>&) {}
-  void automaticErrorRecovery() {}
+  void automaticErrorRecovery() { fake::link().set_mode(RobotMode::kIdle); }
   void setCollisionBehavior(const std::array<double, 7>&, const std::array<double, 7>&, const std::array<double, 7>&,
                             const std::array<double, 7>&, const std::array<double, 6>&, const std::array<double, 6>&,
                             const std::array<double, 6>&, const std::array<double, 6>&) {}

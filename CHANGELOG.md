@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+- `State.robot_mode` and the `RobotMode` enum: the mode of the arm, as libfranka reads it. A reflex can leave the arm
+  in `Reflex` with no error flag, so `State.error` reads 0 while the arm refuses every move. `robot_mode` reads
+  `Reflex` until a recovery.
+
 ## [0.12.10] - 2026-12-12
 
 ### Changed
