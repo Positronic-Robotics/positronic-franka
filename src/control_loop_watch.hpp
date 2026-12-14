@@ -52,11 +52,13 @@ class ControlLoopWatch {
     std::lock_guard<std::mutex> lk(mutex_);
     last_tick_ = Clock::now();
     exited_ = false;
+    ticked_ = false;
   }
 
   void tick() {
     std::lock_guard<std::mutex> lk(mutex_);
     last_tick_ = Clock::now();
+    ticked_ = true;
   }
 
   // The tick that started at the last tick() ends now.
@@ -108,6 +110,12 @@ class ControlLoopWatch {
     return !exited_ && Clock::now() - last_tick_ >= timeout_;
   }
 
+  // A loop runs, has ticked, and has not ticked for `silence`.
+  bool silent_after_a_tick(Clock::duration silence) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return !exited_ && ticked_ && Clock::now() - last_tick_ >= silence;
+  }
+
   // Waits while the loop ticks, until it exits or stops ticking.
   LoopEnd wait_for_exit() {
     std::unique_lock<std::mutex> lk(mutex_);
@@ -125,6 +133,8 @@ class ControlLoopWatch {
   std::condition_variable exit_cv_;
   Clock::time_point last_tick_{};
   bool exited_ = true;
+  // The loop has ticked since its start.
+  bool ticked_ = false;
   const Clock::time_point created_ = Clock::now();
   std::optional<Clock::time_point> last_report_;
   SlowTicks slow_;

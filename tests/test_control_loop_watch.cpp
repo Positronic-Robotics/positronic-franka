@@ -156,6 +156,27 @@ void each_watch_flags_a_stall_at_its_own_timeout() {
   check(long_watch.stopped_ticking(), "a 1 s watch flags a 1.2 s stall");
 }
 
+void a_loop_with_no_tick_after_a_tick_is_silent_after_that_time() {
+  ControlLoopWatch watch(TIMEOUT);
+  FakeControlLoop loop(watch);
+  std::this_thread::sleep_for(milliseconds(20));
+  check(!watch.silent_after_a_tick(milliseconds(30)), "a loop that ticks every millisecond is not silent");
+  loop.stall();
+  std::this_thread::sleep_for(milliseconds(60));
+  check(watch.silent_after_a_tick(milliseconds(30)), "a loop with no tick for 60 ms is silent for 30 ms");
+}
+
+void a_loop_that_never_ticked_or_exited_is_not_silent_after_a_tick() {
+  ControlLoopWatch watch(TIMEOUT);
+  watch.start();
+  std::this_thread::sleep_for(milliseconds(60));
+  check(!watch.silent_after_a_tick(milliseconds(30)), "a loop that never ticked is not silent after a tick");
+  watch.tick();
+  watch.exited();
+  std::this_thread::sleep_for(milliseconds(60));
+  check(!watch.silent_after_a_tick(milliseconds(30)), "an exited loop is not silent after a tick");
+}
+
 // A tick that sleeps for this takes more than TICK_BUDGET.
 constexpr milliseconds SLOW_TICK{3};
 
@@ -211,6 +232,10 @@ int main() {
       {"a_loop_that_exited_has_not_stopped_ticking", a_loop_that_exited_has_not_stopped_ticking},
       {"a_new_loop_counts_as_ticking_from_its_start", a_new_loop_counts_as_ticking_from_its_start},
       {"each_watch_flags_a_stall_at_its_own_timeout", each_watch_flags_a_stall_at_its_own_timeout},
+      {"a_loop_with_no_tick_after_a_tick_is_silent_after_that_time",
+       a_loop_with_no_tick_after_a_tick_is_silent_after_that_time},
+      {"a_loop_that_never_ticked_or_exited_is_not_silent_after_a_tick",
+       a_loop_that_never_ticked_or_exited_is_not_silent_after_a_tick},
       {"the_ticks_over_the_budget_are_reported_once_with_the_slowest",
        the_ticks_over_the_budget_are_reported_once_with_the_slowest},
       {"the_slow_ticks_are_reported_at_most_once_in_the_report_period",

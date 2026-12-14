@@ -6,6 +6,7 @@
 #include <franka/robot_state.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <algorithm>
 #include <iomanip>
@@ -54,6 +55,9 @@ constexpr double DEFAULT_MOVE_DEADLINE_S = 15.0;
 // A running control loop with no robot state for this long counts as stuck in libfranka. Far above any
 // normal gap: at the end of a motion, libfranka calls no callback for up to about 1.2 s.
 constexpr double DEFAULT_CONTROL_LINK_TIMEOUT_S = 10.0;
+// A running control loop with no robot state for this long after a tick has a motion that the robot ended. From the
+// first state of such a motion, libfranka calls no callback until the robot reports why, after the arm has stopped.
+constexpr std::chrono::milliseconds STALE_STATE_AFTER{50};
 // Within this distance of its target on every joint, rad, a reference that the speed scale of the box slows takes
 // the target. At 1 m from a joint it is 0.1 mm, inside the 1 mm path tolerance of the clip.
 constexpr double BOX_HOLD_TOLERANCE = 1e-4;
@@ -322,8 +326,9 @@ class Robot {
     }
     // A stuck loop serves the same cached state for good, so no robot error can appear in it.
     if (end_stuck_loop_()) {
-      st.error = 1;
-      st.error_message += st.error_message.empty() ? control_link_lost_ : "; " + control_link_lost_;
+      add_error_(st, control_link_lost_);
+    } else if (loop_watch_.silent_after_a_tick(STALE_STATE_AFTER)) {
+      add_error_(st, stale_state_message_());
     }
     // Written here, not in the control loop, so that the write takes no time from a tick.
     if (const std::optional<SlowTicks> slow = loop_watch_.take_slow_ticks())
@@ -1209,6 +1214,18 @@ private:
       throw std::invalid_argument("control_link_timeout_s must be finite and strictly positive");
     }
     return std::chrono::duration_cast<ControlLoopWatch::Clock::duration>(std::chrono::duration<double>(seconds));
+  }
+
+  static void add_error_(State& st, const std::string& text) {
+    st.error = 1;
+    st.error_message += st.error_message.empty() ? text : "; " + text;
+  }
+
+  static std::string stale_state_message_() {
+    std::ostringstream m;
+    m << "no robot state for " << std::chrono::duration<double>(STALE_STATE_AFTER).count()
+      << " s after a control tick: the robot ended the motion, and libfranka waits for its reason";
+    return m.str();
   }
 
   static std::string control_link_lost_message_(double seconds) {
