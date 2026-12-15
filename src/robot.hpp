@@ -101,7 +101,7 @@ struct InternalImpedance {
   }
 };
 
-// Per-joint spring torque rate cap, Nm/s, tuned for the default SoftwareImpedance gains.
+// Per-joint cap, Nm/s, on a step of the spring torque that the arm and the reference speed cap do not make.
 constexpr std::array<double, 7> DEFAULT_MAX_SPRING_TORQUE_RATE = {130.0, 130.0, 130.0, 130.0, 85.0, 60.0, 35.0};
 // Per-joint speed, rad/s, at which the spring reference q_d moves to a new target. Recorded policy motion stays
 // below 1.3 rad/s on every joint over any 0.2 s. The FR3 limit on joints 1 to 4 is 2.62 rad/s.
@@ -118,7 +118,7 @@ struct SoftwareImpedance {
   std::array<double, 7> kqd{4.0, 6.0, 5.0, 5.0, 3.0, 2.0, 1.0};
   std::array<double, 6> kx{750.0, 750.0, 750.0, 15.0, 15.0, 15.0};
   std::array<double, 6> kxd{37.0, 37.0, 37.0, 2.0, 2.0, 2.0};
-  // Per-joint cap on the rate of change of the spring torque, Nm/s.
+  // Per-joint cap, Nm/s, on a step of the spring torque that the arm and the reference speed cap do not make.
   std::array<double, 7> max_spring_torque_rate = DEFAULT_MAX_SPRING_TORQUE_RATE;
   // Per-joint speed at which the spring reference q_d moves to a new target, rad/s.
   std::array<double, 7> max_reference_speed = DEFAULT_MAX_REFERENCE_SPEED;
@@ -709,8 +709,8 @@ private:
 
   // Torque-interface control loop running the polymetis hybrid impedance law:
   //   tau = (J^T Kx J + Kq)(q_d - q) - (J^T Kxd J + Kqd) dq + coriolis
-  // with the spring term rate-capped (impedance_law.hpp). Gravity is compensated by libfranka underneath the
-  // torque command. Shares the target/stop/goal machinery with the position loop; only the reference differs:
+  // with a jump of the spring term rate-capped (impedance_law.hpp). Gravity is compensated by libfranka underneath
+  // the torque command. Shares the target/stop/goal machinery with the position loop; only the reference differs:
   // q_d moves to each target in a straight line at max_reference_speed, and moves tool_point no faster than
   // max_tool_point_speed, where the position loop shapes a Ruckig trajectory.
   void run_joint_torque_control_(SoftwareImpedance imp) {
@@ -828,7 +828,7 @@ private:
           const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
           const Matrix7d Kd = J.transpose() * Kxd.asDiagonal() * J + Matrix7d(Kqd.asDiagonal());
           const Vector7d tau = impedance_torque(Kp, Kd, ref, q, dq, Eigen::Map<const Vector7d>(cor.data()),
-                                                spring_limiter, period.toSec());
+                                                spring_limiter, max_reference_speed, period.toSec());
 
           std::array<double, 7> tau_arr;
           Eigen::Map<Vector7d>(tau_arr.data()) = tau;

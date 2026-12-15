@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- In `SoftwareImpedance`, `max_spring_torque_rate` no longer slows the response of the spring to the arm's own motion.
+  The cap acted on the change of the whole spring term `Kp (q_d - q)`. With joint 1 at 280 Nm/rad and the default
+  130 Nm/s, it held the spring torque back whenever joint 1 moved faster than 0.46 rad/s. When the target then turned,
+  the sent spring torque kept pushing the old way for up to 0.2 s, and the arm swung past its targets in a growing
+  oscillation. Now the motion of the arm and a move of `q_d` within `max_reference_speed` change the spring torque in
+  full. The cap acts on the rest: a jump of `q_d`, such as a stop that sets `q_d = q`, and a change of the stiffness.
+  A stop still ramps the old spring torque out at the cap, and finishes only when that ramp has ended.
+
 ## [0.12.12] - 2026-12-15
 
 ### Fixed
