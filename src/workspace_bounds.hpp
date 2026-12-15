@@ -33,14 +33,20 @@ inline const std::string SELF_COLLISION_KEY = "self";
 // How far a normal or a rotation may be from unit length or orthonormal.
 constexpr double WORKSPACE_BOUNDS_UNIT_TOLERANCE = 1e-6;
 
-// The sides of the workspace box, the pose of the arm base in the rig frame, and the touch speed: the most speed, m/s,
-// at which a pad that may pass a side meets it. The sides are kept in the order of their names, so the hash does not
-// depend on the order in which the caller gives them.
+// The press cap of a box unless one is given, N. It sits under the force thresholds of the libfranka collision
+// behaviour, which stay as the backstop.
+constexpr double DEFAULT_PRESS_CAP = 10.0;
+
+// The sides of the workspace box, the pose of the arm base in the rig frame, the touch speed: the most speed, m/s, at
+// which a pad that may pass a side meets it, and the press cap: the most force, N, with which the torque loop presses a
+// pad past a side. The sides are kept in the order of their names, so the hash does not depend on the order in which
+// the caller gives them.
 class WorkspaceBounds {
  public:
   explicit WorkspaceBounds(std::vector<Side> sides, const Eigen::Matrix4d& base_pose = Eigen::Matrix4d::Identity(),
-                           double touch_speed = shared_kinematics::GuardParams{}.touch_speed)
-      : sides_(std::move(sides)), base_pose_(base_pose), touch_speed_(touch_speed) {
+                           double touch_speed = shared_kinematics::GuardParams{}.touch_speed,
+                           double press_cap = DEFAULT_PRESS_CAP)
+      : sides_(std::move(sides)), base_pose_(base_pose), touch_speed_(touch_speed), press_cap_(press_cap) {
     std::sort(sides_.begin(), sides_.end(), [](const Side& a, const Side& b) { return a.name < b.name; });
     validate_();
     hash_ = compute_hash_();
@@ -50,8 +56,9 @@ class WorkspaceBounds {
   // The arm base in the rig frame, T_rig_base.
   const Eigen::Matrix4d& base_pose() const { return base_pose_; }
   double touch_speed() const { return touch_speed_; }
-  // 16 hex digits of the 64-bit FNV-1a hash of the names, the kinds, every number of the sides, the base pose, and the
-  // touch speed.
+  double press_cap() const { return press_cap_; }
+  // 16 hex digits of the 64-bit FNV-1a hash of the names, the kinds, every number of the sides, the base pose, the
+  // touch speed and the press cap.
   const std::string& hash() const { return hash_; }
 
  private:
@@ -77,6 +84,8 @@ class WorkspaceBounds {
     if (!rigid) throw std::invalid_argument("base_pose must be a finite rigid transform (4x4, last row 0 0 0 1)");
     if (!std::isfinite(touch_speed_) || !(touch_speed_ > 0.0))
       throw std::invalid_argument("the touch speed must be finite and more than 0");
+    if (!std::isfinite(press_cap_) || !(press_cap_ > 0.0))
+      throw std::invalid_argument("the press cap must be finite and more than 0");
   }
 
   std::string compute_hash_() const {
@@ -104,6 +113,7 @@ class WorkspaceBounds {
     }
     for (int i = 0; i < 16; ++i) number(base_pose_(i));
     number(touch_speed_);
+    number(press_cap_);
     static const char* digits = "0123456789abcdef";
     std::string out(16, '0');
     for (int i = 15; i >= 0; --i, h >>= 4) out[i] = digits[h & 0xf];
@@ -113,6 +123,7 @@ class WorkspaceBounds {
   std::vector<Side> sides_;
   Eigen::Matrix4d base_pose_;
   double touch_speed_;
+  double press_cap_;
   std::string hash_;
 };
 
@@ -126,7 +137,11 @@ struct GuardReport {
   // Per side: the deepest that a bounded part went past its floor at that side, from the measured joints, m.
   // A side that no part passed has no entry.
   std::map<std::string, double> deepest;
-
+  // Per side: how many torque-loop ticks the press cap held the reference back from a pad past that side.
+  std::map<std::string, std::uint64_t> pressed_ticks;
+  // Per side: the most force with which the torque loop pressed a pad past that side, N, as the spring of the law
+  // gives it. A side that no pad was pressed past has no entry.
+  std::map<std::string, double> peak_press;
 };
 
 // The counts of a GuardReport in storage sized for its keys at the start, so that a control tick counts with no heap
@@ -140,6 +155,8 @@ class GuardCounts {
     bindings_.assign(keys_.size(), 0);
     slowed_ticks_.assign(keys_.size(), 0);
     deepest_.assign(keys_.size(), 0.0);
+    pressed_ticks_.assign(keys_.size(), 0);
+    peak_press_.assign(keys_.size(), 0.0);
   }
 
   void count_binding(std::string_view key) { ++bindings_[at_(key)]; }
@@ -150,6 +167,13 @@ class GuardCounts {
     deepest = std::max(deepest, past_floor);
   }
 
+  void count_pressed(std::string_view side) { ++pressed_ticks_[at_(side)]; }
+  void record_press(std::string_view side, double press) {
+    if (!(press > 0.0)) return;
+    double& peak = peak_press_[at_(side)];
+    peak = std::max(peak, press);
+  }
+
   // The report, with an entry for each key that a count reached.
   GuardReport report() const {
     GuardReport out;
@@ -157,6 +181,8 @@ class GuardCounts {
       if (bindings_[i] > 0) out.bindings.emplace(keys_[i], bindings_[i]);
       if (slowed_ticks_[i] > 0) out.slowed_ticks.emplace(keys_[i], slowed_ticks_[i]);
       if (deepest_[i] > 0.0) out.deepest.emplace(keys_[i], deepest_[i]);
+      if (pressed_ticks_[i] > 0) out.pressed_ticks.emplace(keys_[i], pressed_ticks_[i]);
+      if (peak_press_[i] > 0.0) out.peak_press.emplace(keys_[i], peak_press_[i]);
     }
     return out;
   }
@@ -172,6 +198,8 @@ class GuardCounts {
   std::vector<std::uint64_t> bindings_;
   std::vector<std::uint64_t> slowed_ticks_;
   std::vector<double> deepest_;
+  std::vector<std::uint64_t> pressed_ticks_;
+  std::vector<double> peak_press_;
 };
 
 }  // namespace positronic_franka

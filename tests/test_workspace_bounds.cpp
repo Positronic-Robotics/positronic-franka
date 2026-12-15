@@ -62,7 +62,7 @@ void the_hash_of_a_known_box_is_stable() {
   const std::string hash = WorkspaceBounds(desk_and_front()).hash();
   check(hash.size() == 16 && hash.find_first_not_of("0123456789abcdef") == std::string::npos,
         "the hash is not 16 hex digits: " + hash);
-  check(hash == "7d3bc42307bea570", "the hash of the known box changed: " + hash);
+  check(hash == "0db70f23eea547b4", "the hash of the known box changed: " + hash);
 }
 
 void the_hash_changes_with_every_name_kind_and_number() {
@@ -84,7 +84,8 @@ void the_hash_changes_with_every_name_kind_and_number() {
     hashes.insert(WorkspaceBounds(sides, pose).hash());
   }
   hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.02).hash());
-  check(hashes.size() == changes.size() + 2, "a change keeps the hash");
+  hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, 8.0).hash());
+  check(hashes.size() == changes.size() + 3, "a change keeps the hash");
 }
 
 void the_touch_speed_of_a_box_is_that_of_the_core_unless_given() {
@@ -128,6 +129,9 @@ void a_bad_box_is_refused() {
   for (const double speed : {0.0, -0.01, nan, inf})
     check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), speed); }),
           "a touch speed of " + std::to_string(speed) + " is taken");
+  for (const double cap : {0.0, -1.0, nan, inf})
+    check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, cap); }),
+          "a press cap of " + std::to_string(cap) + " is taken");
 }
 
 void a_turned_and_moved_base_pose_is_taken() {
@@ -153,12 +157,18 @@ void the_report_counts_bindings_and_keeps_the_deepest_pass() {
   counts.record_depth("front", 0.0);
   counts.record_depth("front", -0.01);
   counts.record_depth("left", std::numeric_limits<double>::quiet_NaN());
+  counts.count_pressed("desk");
+  counts.record_press("desk", 6.0);
+  counts.record_press("desk", 4.0);
+  counts.record_press("front", -1.0);
   const GuardReport report = counts.report();
   check(report.bindings.at("desk") == 2 && report.bindings.at("self") == 1 && report.bindings.size() == 2,
         "the bindings are not counted per key");
   check(report.slowed_ticks.size() == 1 && report.slowed_ticks.at("front") == 1, "the slowed ticks are not counted");
   check(report.deepest.size() == 1 && report.deepest.at("desk") == 0.002,
         "the report keeps more than the deepest pass of each side");
+  check(report.pressed_ticks.size() == 1 && report.pressed_ticks.at("desk") == 1, "the pressed ticks are not counted");
+  check(report.peak_press.size() == 1 && report.peak_press.at("desk") == 6.0, "the report keeps more than the peak press");
   check(refused([&] { counts.count_binding("back"); }), "a count at a side that the bounds do not have is taken");
 }
 

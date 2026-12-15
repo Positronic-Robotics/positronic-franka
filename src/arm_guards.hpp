@@ -72,7 +72,7 @@ inline std::optional<WorkspaceBounds> with_no_pad_depth(const std::optional<Work
   if (!bounds) return std::nullopt;
   std::vector<Side> sides = bounds->sides();
   for (Side& side : sides) side.pad_allowance = std::min(side.pad_allowance, 0.0);
-  return WorkspaceBounds(std::move(sides), bounds->base_pose(), bounds->touch_speed());
+  return WorkspaceBounds(std::move(sides), bounds->base_pose(), bounds->touch_speed(), bounds->press_cap());
 }
 
 // The guards of each control loop for one box. The position loop is stiff, so there a pad stops at each side. The

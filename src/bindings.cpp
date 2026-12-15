@@ -115,13 +115,16 @@ PYBIND11_MODULE(_franka, m) {
       "most speed at which a pad meets a side it may pass. Only the torque loop lets a pad past a side; in the "
       "position loop each pad stops at each side. Raises ValueError for no side, a side without a name or named "
       "'self', two sides of one name, a normal not of unit length, a number that is not finite, a base_pose that "
-      "is not a rigid transform, or a touch_speed that is not more than 0")
-      .def(py::init<std::vector<positronic_franka::Side>, const Eigen::Matrix4d&, double>(), py::arg("sides"),
-           py::arg("base_pose") = Eigen::Matrix4d::Identity().eval(), py::kw_only(),
-           py::arg("touch_speed") = shared_kinematics::GuardParams{}.touch_speed)
+      "is not a rigid transform, or a touch_speed or press_cap that is not more than 0. press_cap, N, is the most "
+      "force with which the torque loop presses a pad past a side")
+      .def(py::init<std::vector<positronic_franka::Side>, const Eigen::Matrix4d&, double, double>(),
+           py::arg("sides"), py::arg("base_pose") = Eigen::Matrix4d::Identity().eval(), py::kw_only(),
+           py::arg("touch_speed") = shared_kinematics::GuardParams{}.touch_speed,
+           py::arg("press_cap") = positronic_franka::DEFAULT_PRESS_CAP)
       .def_property_readonly("sides", &positronic_franka::WorkspaceBounds::sides, "The sides, in the order of names")
       .def_property_readonly("base_pose", &positronic_franka::WorkspaceBounds::base_pose)
       .def_property_readonly("touch_speed", &positronic_franka::WorkspaceBounds::touch_speed)
+      .def_property_readonly("press_cap", &positronic_franka::WorkspaceBounds::press_cap)
       .def_property_readonly("hash", &positronic_franka::WorkspaceBounds::hash,
                              "16 hex digits that change with any name, kind or number of the box");
 
@@ -227,6 +230,16 @@ PYBIND11_MODULE(_franka, m) {
           [](const positronic_franka::State& s) { return s.guard.deepest; },
           "Per side: the deepest that a bounded point went past its floor, from the measured joints, m, since the "
           "last set_workspace_bounds or the start of the Robot. A side that no point passed has no entry")
+      .def_property_readonly(
+          "pressed_ticks",
+          [](const positronic_franka::State& s) { return s.guard.pressed_ticks; },
+          "Per side: how many torque-loop ticks the press cap held the reference back from a pad past that side, "
+          "since the last set_workspace_bounds or the start of the Robot")
+      .def_property_readonly(
+          "peak_press",
+          [](const positronic_franka::State& s) { return s.guard.peak_press; },
+          "Per side: the most force, N, with which the torque loop pressed a pad past that side, as the spring of "
+          "the law gives it, since the last set_workspace_bounds or the start of the Robot")
       .def_property_readonly(
           "committed_target",
           [](const positronic_franka::State& s) { return s.committed_target; },

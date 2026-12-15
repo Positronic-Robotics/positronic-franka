@@ -24,7 +24,9 @@
 #include <stdexcept>
 #include <utility>
 #include <variant>
+#include <vector>
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 
 #include "control_loop_watch.hpp"
@@ -110,6 +112,28 @@ constexpr std::array<double, 7> DEFAULT_MAX_REFERENCE_SPEED = {1.5, 1.5, 1.5, 1.
 constexpr std::array<double, 3> DEFAULT_STIFFNESS_POINT = {0.0, 0.0, 0.0};
 // The tool point whose speed max_tool_point_speed caps, in flange axes from the flange origin, m: the flange.
 constexpr std::array<double, 3> DEFAULT_TOOL_POINT = {0.0, 0.0, 0.0};
+
+// The compliance g^T Kp^+ g of a spring stiffness Kp along a joint direction g. Kp is positive semidefinite: with the
+// joint half of the gains off it is singular along the self-motion of the arm. A stiffness under a millionth of the
+// stiffest counts as none, so a direction with only such stiffness has compliance 0.
+class SpringCompliance {
+ public:
+  explicit SpringCompliance(const Eigen::Matrix<double, 7, 7>& Kp) : eig_(Kp) {
+    floor_ = 1e-6 * eig_.eigenvalues().maxCoeff();
+  }
+  double along(const Eigen::Matrix<double, 7, 1>& g) const {
+    double compliance = 0.0;
+    for (int i = 0; i < 7; ++i) {
+      const double stiffness = eig_.eigenvalues()(i);
+      if (stiffness > floor_) compliance += std::pow(eig_.eigenvectors().col(i).dot(g), 2) / stiffness;
+    }
+    return compliance;
+  }
+
+ private:
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> eig_;
+  double floor_;
+};
 
 // Gain defaults are copied from fairo polymetis/conf/robot_client/franka_hardware.yaml, the
 // configuration HybridJointImpedanceControl runs with in the DROID data-collection stack.
@@ -797,6 +821,9 @@ private:
                                               period.toSec());
           }
           if (guard.box && next_ref != ref) next_ref = slow_near_the_box_(guard, ref, next_ref, target, period.toSec());
+          const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
+          const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
+          if (guard.box) next_ref = cap_the_press_(guard, q, ref, next_ref, Kp);
           ref = line_check.within_checked(next_ref);
 
           // The position loop's arrival rule: there is no arrival to test while the reference still moves.
@@ -822,10 +849,8 @@ private:
             last_software_ref_ = ref;
           }
 
-          const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
           const auto cor = model_->coriolis(st);
 
-          const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
           const Matrix7d Kd = J.transpose() * Kxd.asDiagonal() * J + Matrix7d(Kqd.asDiagonal());
           const Vector7d tau = impedance_torque(Kp, Kd, ref, q, dq, Eigen::Map<const Vector7d>(cor.data()),
                                                 spring_limiter, max_reference_speed, period.toSec());
@@ -1072,8 +1097,13 @@ private:
     std::shared_ptr<const sk::Guard> target;
     // The generation of these guards. The loop writes to the guard report only while it is the generation in force.
     std::uint64_t version = 0;
+    // The press cap of the box, N; 0 with no bounds.
+    double press_cap = 0.0;
     sk::Guard::Scratch scratch;
+    // The distances at the measured joints of this tick, from record_deepest_.
     sk::Distances rows;
+    // Per row of `rows`, the force with which the spring presses that pad past its side, N; 0 for no press.
+    std::vector<double> presses;
   };
 
   // Gives a control loop the guards of its `loop` in force when set_workspace_bounds changed them since it last looked.
@@ -1082,6 +1112,7 @@ private:
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
     guard.target = (guards_.*loop).target;
+    guard.press_cap = workspace_bounds_ ? workspace_bounds_->press_cap() : 0.0;
     guard.version = guards_version_.load();
   }
 
@@ -1179,6 +1210,42 @@ private:
     }
     const Vector7d slowed = ref + scale.s * (next - ref);
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
+  }
+
+  // The step from `ref` to `next`, cut so that the spring press k (g . (q - ref)), k = 1 / (g^T Kp^+ g), of no pad
+  // past a side goes over the press cap. Reads the rows of record_deepest_.
+  Vector7d cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
+                          const Matrix7d& Kp) {
+    std::optional<SpringCompliance> spring;
+    const std::vector<sk::PlaneDistance>& rows = guard.rows.planes;
+    guard.presses.assign(rows.size(), 0.0);
+    double s = 1.0;
+    std::optional<std::string_view> capped;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const sk::PlaneDistance& row = rows[i];
+      if (!(row.floor < 0.0 && row.distance < 0.0)) continue;  // only a pad that may pass the side, and is past it
+      const Vector7d g = row.gradient;
+      if (!spring) spring.emplace(Kp);
+      const double compliance = spring->along(g);
+      if (!(compliance > 0.0)) continue;  // the spring has no stiffness along g, so it cannot press the pad
+      const double lead = g.dot(q - ref);
+      guard.presses[i] = lead / compliance;
+      const double deeper = g.dot(ref - next);
+      if (!(deeper > 0.0)) continue;
+      const double room = std::max(0.0, guard.press_cap * compliance - lead);
+      if (room < s * deeper) {
+        s = room / deeper;
+        capped = row.side;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(guard_mutex_);
+      if (guards_version_.load() == guard.version) {
+        for (std::size_t i = 0; i < rows.size(); ++i) guard_counts_.record_press(rows[i].side, guard.presses[i]);
+        if (capped) guard_counts_.count_pressed(*capped);
+      }
+    }
+    return capped ? Vector7d(ref + s * (next - ref)) : next;
   }
 
   // The joints that the control loop moves from: the torque loop's reference, or the position loop's last command.
