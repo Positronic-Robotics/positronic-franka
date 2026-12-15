@@ -1148,6 +1148,68 @@ void past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box() {
   check(fast > 0.03, "at a touch speed of 5 cm/s the pad goes down at " + std::to_string(fast) + " m/s");
 }
 
+// A desk 5 mm over the pad at HAND_DOWN, with a pad depth of 30 mm and a press cap of `press_cap` N.
+WorkspaceBounds a_desk_over_the_pad(double press_cap) {
+  const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
+  const double height = pad_height(a_desk_under_the_pad(), hand_down);
+  return WorkspaceBounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), a_desk_under_the_pad().sides()[0].d -
+                                                                                     height - 0.005,
+                           0.03, -0.005}},
+                         Eigen::Matrix4d::Identity(), shared_kinematics::GuardParams{}.touch_speed, press_cap);
+}
+
+// The press of the spring of the default software impedance on the pad, N, with the reference at `ref` and the arm at
+// `q`: k (g . (q - ref)), with g the gradient of the pad distance to the desk and k = 1 / (g^T Kp^-1 g).
+double spring_press(Robot& robot, const WorkspaceBounds& desk, const Vector7d& q, const Vector7d& ref) {
+  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
+  model.self.pairs.clear();
+  Vector7d g = Vector7d::Zero();
+  for (const auto& row : shared_kinematics::Guard(model, desk.sides()).distances(q).planes)
+    if (row.body == "pads") g = row.gradient;
+  const SoftwareImpedance gains;
+  const auto J = robot.zero_jacobian(q, gains.stiffness_point);
+  const Eigen::Matrix<double, 7, 7> Kp =
+      J.transpose() * Eigen::Map<const Eigen::Matrix<double, 6, 1>>(gains.kx.data()).asDiagonal() * J +
+      Eigen::Matrix<double, 7, 7>(Eigen::Map<const Vector7d>(gains.kq.data()).asDiagonal());
+  return g.dot(q - ref) / g.dot(Kp.ldlt().solve(g));
+}
+
+// The arm holds the pad 5 mm past the desk, and the target is 20 mm deeper. The reference goes down until the spring
+// presses the pad with the press cap, and holds there. Returns the reference pad depth at the end, m.
+double reference_depth_under_the_press_cap(double press_cap) {
+  const WorkspaceBounds desk = a_desk_over_the_pad(press_cap);
+  Robot robot = robot_with_the_hand_down(desk, SoftwareImpedance{});
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
+  check(std::abs(pad_height(desk, hand_down) + 0.005) < 1e-9, "the pad is not 5 mm past the desk");
+  robot.set_target_joints(pad_past_the_desk(0.02));
+  double most = 0.0;
+  check(wait_until([&] {
+          const auto st = robot.state();
+          most = std::max(most, spring_press(robot, desk, st.q, st.q_d));
+          return st.time >= 2.0;
+        }, milliseconds(60000)),
+        "the loop does not tick for 2 s");
+  const auto st = robot.state();
+  robot.stop();
+  check(most <= press_cap * (1.0 + 1e-6), "the spring presses the pad with " + std::to_string(most) + " N");
+  const double press = spring_press(robot, desk, st.q, st.q_d);
+  check(press > 0.99 * press_cap, "the spring presses the pad with " + std::to_string(press) + " N, under the cap");
+  check(st.guard.pressed_ticks.count("desk") && st.guard.pressed_ticks.at("desk") > 0, "no tick counts as pressed");
+  check(st.guard.peak_press.count("desk") && std::abs(st.guard.peak_press.at("desk") - press_cap) < 0.01 * press_cap,
+        "the peak press is not the cap");
+  const double depth = -pad_height(desk, st.q_d);
+  check(depth < -pad_height(desk, *st.committed_target) - 0.002, "the reference reaches the target");
+  return depth;
+}
+
+// The press cap holds the reference where the spring presses a pad past the desk with the cap.
+void the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap() {
+  const double soft = reference_depth_under_the_press_cap(3.0), hard = reference_depth_under_the_press_cap(6.0);
+  check(hard > soft + 0.002, "a cap of 6 N takes the reference " + std::to_string(hard) + " m deep, a cap of 3 N " +
+                                 std::to_string(soft) + " m");
+}
+
 // Moves joint 1 under software impedance with the tool point capped at `max_tool_point_speed` m/s, and returns
 // the joint 1 reference speed, rad/s, over the first 200 ms or more.
 double joint_1_reference_speed_under_tool_point_cap(double max_tool_point_speed) {
@@ -1295,6 +1357,8 @@ int main() {
        a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only},
       {"past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box",
        past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box},
+      {"the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap",
+       the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap},
       {"the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster",
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
       {"a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge",

@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <utility>
 #include <variant>
+#include <vector>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
@@ -797,6 +798,9 @@ private:
                                               period.toSec());
           }
           if (guard.box && next_ref != ref) next_ref = slow_near_the_box_(guard, ref, next_ref, target, period.toSec());
+          const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
+          const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
+          if (guard.box) next_ref = cap_the_press_(guard, q, ref, next_ref, Kp);
           ref = line_check.within_checked(next_ref);
 
           // The position loop's arrival rule: there is no arrival to test while the reference still moves.
@@ -822,10 +826,8 @@ private:
             last_software_ref_ = ref;
           }
 
-          const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
           const auto cor = model_->coriolis(st);
 
-          const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
           const Matrix7d Kd = J.transpose() * Kxd.asDiagonal() * J + Matrix7d(Kqd.asDiagonal());
           const Vector7d tau = impedance_torque(Kp, Kd, ref, q, dq, Eigen::Map<const Vector7d>(cor.data()),
                                                 spring_limiter, max_reference_speed, period.toSec());
@@ -1072,8 +1074,13 @@ private:
     std::shared_ptr<const sk::Guard> target;
     // The generation of these guards. The loop writes to the guard report only while it is the generation in force.
     std::uint64_t version = 0;
+    // The press cap of the box, N; 0 with no bounds.
+    double press_cap = 0.0;
     sk::Guard::Scratch scratch;
+    // The distances at the measured joints of this tick, from record_deepest_.
     sk::Distances rows;
+    // Per row of `rows`, the force with which the spring presses that pad past its side, N; 0 for no press.
+    std::vector<double> presses;
   };
 
   // Gives a control loop the guards of its `loop` in force when set_workspace_bounds changed them since it last looked.
@@ -1082,6 +1089,7 @@ private:
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
     guard.target = (guards_.*loop).target;
+    guard.press_cap = workspace_bounds_ ? workspace_bounds_->press_cap() : 0.0;
     guard.version = guards_version_.load();
   }
 
@@ -1179,6 +1187,43 @@ private:
     }
     const Vector7d slowed = ref + scale.s * (next - ref);
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
+  }
+
+  // The step of the torque-loop reference from `ref` to `next`, cut short so that no pad past a side presses with more
+  // than the press cap. Where the measured arm holds a pad past a side, the spring of the law presses it with about
+  // k (g . (q - ref)): g is the gradient of the distance of the pad to the side, and k = 1 / (g^T Kp^-1 g) is the
+  // stiffness of the law along g. A step that takes the press past the cap stops at the cap, and a reference past the
+  // cap holds, until the arm follows. A step away from the side is not cut. Reads the rows of record_deepest_.
+  Vector7d cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
+                          const Matrix7d& Kp) {
+    const Eigen::LDLT<Matrix7d> spring(Kp);
+    const std::vector<sk::PlaneDistance>& rows = guard.rows.planes;
+    guard.presses.assign(rows.size(), 0.0);
+    double s = 1.0;
+    std::optional<std::string_view> capped;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const sk::PlaneDistance& row = rows[i];
+      if (!(row.floor < 0.0 && row.distance < 0.0)) continue;  // only a pad that may pass the side, and is past it
+      const Vector7d g = row.gradient;
+      const double k = 1.0 / g.dot(spring.solve(g));
+      const double lead = g.dot(q - ref);
+      guard.presses[i] = k * lead;
+      const double deeper = g.dot(ref - next);
+      if (!(deeper > 0.0)) continue;
+      const double room = std::max(0.0, guard.press_cap / k - lead);
+      if (room < s * deeper) {
+        s = room / deeper;
+        capped = row.side;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(guard_mutex_);
+      if (guards_version_.load() == guard.version) {
+        for (std::size_t i = 0; i < rows.size(); ++i) guard_counts_.record_press(rows[i].side, guard.presses[i]);
+        if (capped) guard_counts_.count_pressed(*capped);
+      }
+    }
+    return capped ? Vector7d(ref + s * (next - ref)) : next;
   }
 
   // The joints that the control loop moves from: the torque loop's reference, or the position loop's last command.

@@ -11,6 +11,12 @@
 ### Added
 - `WorkspaceBounds.touch_speed`, m/s (default 0.05, as before): the most speed at which a pad meets a side that it may
   pass. The guards of the box use it. The hash of the bounds covers it, so the hash of every box changes.
+- **Behaviour.** A press cap in the torque loop. `WorkspaceBounds.press_cap`, N (default 10), is the most force with
+  which the spring of the law presses a pad past a side. The torque loop holds its reference back where a step would
+  press harder. The libfranka collision limits stay as a backstop. The hash of the bounds covers the press cap, so the
+  hash of every box changes.
+- `State.pressed_ticks` and `State.peak_press`: per side, the ticks at which the press cap held the reference back,
+  and the most force with which the torque loop pressed a pad past that side.
 
 ## [0.12.13] - 2026-12-15
 
