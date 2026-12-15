@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include <Eigen/QR>
+
 #include "fr3_with_gripper.hpp"
 #include "robot.hpp"
 
@@ -1158,27 +1160,32 @@ WorkspaceBounds a_desk_over_the_pad(double press_cap) {
                          Eigen::Matrix4d::Identity(), shared_kinematics::GuardParams{}.touch_speed, press_cap);
 }
 
-// The press of the spring of the default software impedance on the pad, N, with the reference at `ref` and the arm at
-// `q`: k (g . (q - ref)), with g the gradient of the pad distance to the desk and k = 1 / (g^T Kp^-1 g).
-double spring_press(Robot& robot, const WorkspaceBounds& desk, const Vector7d& q, const Vector7d& ref) {
+// The press of the spring of `gains` on the pad, N, with the reference at `ref` and the arm at `q`: k (g . (q - ref)),
+// with g the gradient of the pad distance to the desk and k = 1 / (g^T Kp^+ g). A stiffness under a millionth of the
+// stiffest counts as none.
+double spring_press(Robot& robot, const WorkspaceBounds& desk, const SoftwareImpedance& gains, const Vector7d& q,
+                    const Vector7d& ref) {
   shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
   model.self.pairs.clear();
   Vector7d g = Vector7d::Zero();
   for (const auto& row : shared_kinematics::Guard(model, desk.sides()).distances(q).planes)
     if (row.body == "pads") g = row.gradient;
-  const SoftwareImpedance gains;
   const auto J = robot.zero_jacobian(q, gains.stiffness_point);
   const Eigen::Matrix<double, 7, 7> Kp =
       J.transpose() * Eigen::Map<const Eigen::Matrix<double, 6, 1>>(gains.kx.data()).asDiagonal() * J +
       Eigen::Matrix<double, 7, 7>(Eigen::Map<const Vector7d>(gains.kq.data()).asDiagonal());
-  return g.dot(q - ref) / g.dot(Kp.ldlt().solve(g));
+  Eigen::CompleteOrthogonalDecomposition<Eigen::Matrix<double, 7, 7>> spring;
+  spring.setThreshold(1e-6);
+  spring.compute(Kp);
+  const double compliance = g.dot(spring.pseudoInverse() * g);
+  return compliance > 0.0 ? g.dot(q - ref) / compliance : 0.0;
 }
 
 // The arm holds the pad 5 mm past the desk, and the target is 20 mm deeper. The reference goes down until the spring
 // presses the pad with the press cap, and holds there. Returns the reference pad depth at the end, m.
-double reference_depth_under_the_press_cap(double press_cap) {
+double reference_depth_under_the_press_cap(double press_cap, const SoftwareImpedance& gains = SoftwareImpedance{}) {
   const WorkspaceBounds desk = a_desk_over_the_pad(press_cap);
-  Robot robot = robot_with_the_hand_down(desk, SoftwareImpedance{});
+  Robot robot = robot_with_the_hand_down(desk, gains);
   link().use_kinematics(franka::fake::Kinematics::kFr3);
   const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
   check(std::abs(pad_height(desk, hand_down) + 0.005) < 1e-9, "the pad is not 5 mm past the desk");
@@ -1186,14 +1193,14 @@ double reference_depth_under_the_press_cap(double press_cap) {
   double most = 0.0;
   check(wait_until([&] {
           const auto st = robot.state();
-          most = std::max(most, spring_press(robot, desk, st.q, st.q_d));
+          most = std::max(most, spring_press(robot, desk, gains, st.q, st.q_d));
           return st.time >= 2.0;
         }, milliseconds(60000)),
         "the loop does not tick for 2 s");
   const auto st = robot.state();
   robot.stop();
   check(most <= press_cap * (1.0 + 1e-6), "the spring presses the pad with " + std::to_string(most) + " N");
-  const double press = spring_press(robot, desk, st.q, st.q_d);
+  const double press = spring_press(robot, desk, gains, st.q, st.q_d);
   check(press > 0.99 * press_cap, "the spring presses the pad with " + std::to_string(press) + " N, under the cap");
   check(st.guard.pressed_ticks.count("desk") && st.guard.pressed_ticks.at("desk") > 0, "no tick counts as pressed");
   check(st.guard.peak_press.count("desk") && std::abs(st.guard.peak_press.at("desk") - press_cap) < 0.01 * press_cap,
@@ -1208,6 +1215,48 @@ void the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the
   const double soft = reference_depth_under_the_press_cap(3.0), hard = reference_depth_under_the_press_cap(6.0);
   check(hard > soft + 0.002, "a cap of 6 N takes the reference " + std::to_string(hard) + " m deep, a cap of 3 N " +
                                  std::to_string(soft) + " m");
+}
+
+// With the joint half off, the stiffness of the law is singular along the self-motion of the arm. The cap still holds.
+void the_press_cap_holds_with_cartesian_gains_only() {
+  const SoftwareImpedance defaults;
+  reference_depth_under_the_press_cap(6.0, SoftwareImpedance({}, {}, defaults.kx, defaults.kxd));
+}
+
+// fr3_with_pads_below_the_gripper() with the origin of link 5 moved 5 mm along its y, as a model a little off the arm.
+shared_kinematics::ArmModel an_fr3_model_off_by_5_mm() {
+  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
+  std::vector<shared_kinematics::Link> links = model.chain.links();
+  links.at(5).origin.translation() += Eigen::Vector3d(0.0, 0.005, 0.0);
+  model.chain = shared_kinematics::Chain(links);
+  return model;
+}
+
+// With the joint half off and a model a little off the arm, the pad gradient of the guard has a part along the
+// self-motion, where the law has no stiffness. The spring presses the pad with the cap and no more.
+void the_press_cap_holds_with_cartesian_gains_only_and_a_model_off_the_arm() {
+  const double press_cap = 6.0;
+  const WorkspaceBounds desk = a_desk_over_the_pad(press_cap);
+  const SoftwareImpedance defaults;
+  const SoftwareImpedance cartesian({}, {}, defaults.kx, defaults.kxd);
+  link().reset();
+  link().place(HAND_DOWN);
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, cartesian, TIMEOUT_S, desk, false,
+              an_fr3_model_off_by_5_mm());
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  robot.set_target_joints(pad_past_the_desk(0.02));
+  double most = 0.0;
+  check(wait_until([&] {
+          const auto st = robot.state();
+          most = std::max(most, spring_press(robot, desk, cartesian, st.q, st.q_d));
+          return st.time >= 2.0;
+        }, milliseconds(60000)),
+        "the loop does not tick for 2 s");
+  const auto st = robot.state();
+  robot.stop();
+  check(most <= 1.1 * press_cap, "the spring presses the pad with " + std::to_string(most) + " N");
+  check(st.guard.peak_press.count("desk") && std::abs(st.guard.peak_press.at("desk") - press_cap) < 0.01 * press_cap,
+        "the peak press is not the cap");
 }
 
 // Moves joint 1 under software impedance with the tool point capped at `max_tool_point_speed` m/s, and returns
@@ -1359,6 +1408,9 @@ int main() {
        past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box},
       {"the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap",
        the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap},
+      {"the_press_cap_holds_with_cartesian_gains_only", the_press_cap_holds_with_cartesian_gains_only},
+      {"the_press_cap_holds_with_cartesian_gains_only_and_a_model_off_the_arm",
+       the_press_cap_holds_with_cartesian_gains_only_and_a_model_off_the_arm},
       {"the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster",
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
       {"a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge",

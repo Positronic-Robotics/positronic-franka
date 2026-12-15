@@ -26,6 +26,7 @@
 #include <variant>
 #include <vector>
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 
 #include "control_loop_watch.hpp"
@@ -111,6 +112,28 @@ constexpr std::array<double, 7> DEFAULT_MAX_REFERENCE_SPEED = {1.5, 1.5, 1.5, 1.
 constexpr std::array<double, 3> DEFAULT_STIFFNESS_POINT = {0.0, 0.0, 0.0};
 // The tool point whose speed max_tool_point_speed caps, in flange axes from the flange origin, m: the flange.
 constexpr std::array<double, 3> DEFAULT_TOOL_POINT = {0.0, 0.0, 0.0};
+
+// The compliance g^T Kp^+ g of a spring stiffness Kp along a joint direction g. Kp is positive semidefinite: with the
+// joint half of the gains off it is singular along the self-motion of the arm. A stiffness under a millionth of the
+// stiffest counts as none, so a direction with only such stiffness has compliance 0.
+class SpringCompliance {
+ public:
+  explicit SpringCompliance(const Eigen::Matrix<double, 7, 7>& Kp) : eig_(Kp) {
+    floor_ = 1e-6 * eig_.eigenvalues().maxCoeff();
+  }
+  double along(const Eigen::Matrix<double, 7, 1>& g) const {
+    double compliance = 0.0;
+    for (int i = 0; i < 7; ++i) {
+      const double stiffness = eig_.eigenvalues()(i);
+      if (stiffness > floor_) compliance += std::pow(eig_.eigenvectors().col(i).dot(g), 2) / stiffness;
+    }
+    return compliance;
+  }
+
+ private:
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> eig_;
+  double floor_;
+};
 
 // Gain defaults are copied from fairo polymetis/conf/robot_client/franka_hardware.yaml, the
 // configuration HybridJointImpedanceControl runs with in the DROID data-collection stack.
@@ -1189,11 +1212,11 @@ private:
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
   }
 
-  // The step from `ref` to `next`, cut so that the spring press k (g . (q - ref)), k = 1 / (g^T Kp^-1 g), of no pad
+  // The step from `ref` to `next`, cut so that the spring press k (g . (q - ref)), k = 1 / (g^T Kp^+ g), of no pad
   // past a side goes over the press cap. Reads the rows of record_deepest_.
   Vector7d cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
                           const Matrix7d& Kp) {
-    const Eigen::LDLT<Matrix7d> spring(Kp);
+    std::optional<SpringCompliance> spring;
     const std::vector<sk::PlaneDistance>& rows = guard.rows.planes;
     guard.presses.assign(rows.size(), 0.0);
     double s = 1.0;
@@ -1202,12 +1225,14 @@ private:
       const sk::PlaneDistance& row = rows[i];
       if (!(row.floor < 0.0 && row.distance < 0.0)) continue;  // only a pad that may pass the side, and is past it
       const Vector7d g = row.gradient;
-      const double k = 1.0 / g.dot(spring.solve(g));
+      if (!spring) spring.emplace(Kp);
+      const double compliance = spring->along(g);
+      if (!(compliance > 0.0)) continue;  // the spring has no stiffness along g, so it cannot press the pad
       const double lead = g.dot(q - ref);
-      guard.presses[i] = k * lead;
+      guard.presses[i] = lead / compliance;
       const double deeper = g.dot(ref - next);
       if (!(deeper > 0.0)) continue;
-      const double room = std::max(0.0, guard.press_cap / k - lead);
+      const double room = std::max(0.0, guard.press_cap * compliance - lead);
       if (room < s * deeper) {
         s = room / deeper;
         capped = row.side;
