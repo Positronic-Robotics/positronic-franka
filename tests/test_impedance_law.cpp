@@ -54,29 +54,36 @@ std::array<double, 7> uniform(double v) {
   return a;
 }
 
-void a_target_step_ramps_the_spring_torque_at_the_cap_rate() {
+// The reference speed of the torque loop's default, rad/s.
+const Vector7d LOOP_REFERENCE_SPEED = Vector7d::Constant(1.5);
+
+// A reference step past max_reference_speed is a jump: the part within the speed comes in at once, the rest at the cap.
+void a_reference_jump_ramps_the_spring_torque_at_the_cap_rate() {
   const Matrix7d Kp = stiffness();
   const Vector7d q = Vector7d::Constant(0.2);
   const Vector7d target = q + Vector7d::Constant(0.3);
   const double rate = 100.0;  // Nm/s
   const double dt = 1.3e-3;   // not 1 ms, so a fixed-period step would show
   SpringTorqueRateLimiter limiter(uniform(rate));
-  limiter.limit(Kp * (q - q), dt);  // at rest at q
+  limiter.limit(Kp, q, q, LOOP_REFERENCE_SPEED, dt);  // at rest at q
 
   const Vector7d full = Kp * (target - q);
+  const Vector7d within_speed = Kp * Vector7d::Constant(1.5 * dt);
   check((full.cwiseAbs().array() > 10.0 * rate * dt).all(), "the step is many cap steps away");
   Vector7d previous = Vector7d::Zero();
   for (int tick = 1; tick <= 5; ++tick) {
-    const Vector7d spring = limiter.limit(full, dt);
+    const Vector7d spring = limiter.limit(Kp, target, q, LOOP_REFERENCE_SPEED, dt);
     for (int i = 0; i < 7; ++i) {
-      check(near(spring(i) - previous(i), std::copysign(rate * dt, full(i))),
+      const double expected = std::copysign(rate * dt, full(i)) + (tick == 1 ? within_speed(i) : 0.0);
+      check(near(spring(i) - previous(i), expected),
             "tick " + std::to_string(tick) + " joint " + std::to_string(i) + " moves by rate * dt");
     }
     previous = spring;
   }
 
   // Once inside one step of the target torque it lands on it exactly.
-  for (int tick = 0; tick < 10000 && previous != full; ++tick) previous = limiter.limit(full, dt);
+  for (int tick = 0; tick < 10000 && previous != full; ++tick)
+    previous = limiter.limit(Kp, target, q, LOOP_REFERENCE_SPEED, dt);
   check(previous == full, "the ramp ends on the uncapped spring torque");
 }
 
@@ -85,7 +92,8 @@ void a_target_on_the_first_tick_ramps_from_zero_spring_torque() {
   const double dt = 1e-3;
   SpringTorqueRateLimiter limiter(uniform(rate));
   const Vector7d full = stiffness() * Vector7d::Constant(0.3);
-  const Vector7d first = limiter.limit(full, dt);
+  const Vector7d first =
+      limiter.limit(stiffness(), Vector7d::Constant(0.3), Vector7d::Zero(), LOOP_REFERENCE_SPEED, dt);
   for (int i = 0; i < 7; ++i) {
     check(near(first(i), std::copysign(rate * dt, full(i))),
           "joint " + std::to_string(i) + " moves one step from zero");
@@ -99,11 +107,11 @@ void damping_and_coriolis_pass_through_uncapped() {
   const Vector7d q_d = q;  // no spring torque, so the cap has nothing to hold back
   const Vector7d coriolis = Vector7d::LinSpaced(-2.0, 3.0);
   SpringTorqueRateLimiter limiter(uniform(1.0));
-  impedance_torque(Kp, Kd, q_d, q, Vector7d::Zero(), Vector7d::Zero(), limiter, 0.0);
+  impedance_torque(Kp, Kd, q_d, q, Vector7d::Zero(), Vector7d::Zero(), limiter, LOOP_REFERENCE_SPEED, 0.0);
 
   // A velocity step makes a damping step far past the 1 Nm/s cap.
   const Vector7d dq = Vector7d::Constant(1.5);
-  const Vector7d tau = impedance_torque(Kp, Kd, q_d, q, dq, coriolis, limiter, 1e-3);
+  const Vector7d tau = impedance_torque(Kp, Kd, q_d, q, dq, coriolis, limiter, LOOP_REFERENCE_SPEED, 1e-3);
   check(tau == -(Kd * dq) + coriolis, "damping and coriolis arrive in full on the first tick");
 }
 
@@ -120,7 +128,7 @@ void a_cap_above_the_spring_torque_change_leaves_the_law_unchanged() {
     const Vector7d spring = Kp * (q_d - q);
     if (tick > 0) check((spring - previous_spring).cwiseAbs().maxCoeff() < 1.0, "the change stays inside the cap");
     previous_spring = spring;
-    const Vector7d tau = impedance_torque(Kp, Kd, q_d, q, dq, coriolis, limiter, 1e-3);
+    const Vector7d tau = impedance_torque(Kp, Kd, q_d, q, dq, coriolis, limiter, LOOP_REFERENCE_SPEED, 1e-3);
     const Vector7d uncapped = Kp * (q_d - q) - Kd * dq + coriolis;
     check(tau == uncapped, "tick " + std::to_string(tick) + " equals the uncapped law exactly");
     q += 1e-3 * dq;
@@ -130,10 +138,11 @@ void a_cap_above_the_spring_torque_change_leaves_the_law_unchanged() {
 
 void a_cap_change_mid_session_ramps_from_the_last_spring_torque() {
   const Matrix7d Kp = stiffness();
+  const Vector7d q = Vector7d::Zero();
   SpringTorqueRateLimiter limiter(uniform(1000.0));
-  const Vector7d before = limiter.limit(Kp * Vector7d::Constant(0.1), 1e-3);
+  const Vector7d before = limiter.limit(Kp, Vector7d::Constant(0.1 / 1000.0), q, LOOP_REFERENCE_SPEED, 1e-3);
   limiter.set_max_rate(uniform(50.0));
-  const Vector7d after = limiter.limit(Kp * Vector7d::Constant(0.5), 1e-3);
+  const Vector7d after = limiter.limit(Kp, Vector7d::Constant(0.5), q, Vector7d::Constant(1e-9), 1e-3);
   check(((after - before).array().abs() - 50.0 * 1e-3).abs().maxCoeff() < 1e-9,
         "the first tick at the new cap moves one new step from the torque the arm already had");
 }
@@ -141,21 +150,124 @@ void a_cap_change_mid_session_ramps_from_the_last_spring_torque() {
 void a_stop_with_a_still_arm_settles_only_once_the_spring_torque_ramps_to_zero() {
   const double tolerance = 0.05;  // rad/s
   const Vector7d still = Vector7d::Zero();
+  const Matrix7d Kp = Matrix7d::Identity() * 100.0;
+  const Vector7d q = Vector7d::Constant(0.3);
   SpringTorqueRateLimiter limiter(uniform(35.0));
-  for (int tick = 0; tick < 2000; ++tick) limiter.limit(Vector7d::Constant(10.0), 1e-3);  // held at 10 Nm
+  // Held at 10 Nm.
+  for (int tick = 0; tick < 2000; ++tick) limiter.limit(Kp, q + Vector7d::Constant(0.1), q, LOOP_REFERENCE_SPEED, 1e-3);
 
   // The stop sets q_d = q, so the spring torque the limiter is given drops to zero.
   int ticks = 0;
   for (; ticks < 2000; ++ticks) {
-    const Vector7d spring = limiter.limit(Vector7d::Zero(), 1e-3);
+    const Vector7d spring = limiter.limit(Kp, q, q, LOOP_REFERENCE_SPEED, 1e-3);
     if (stop_has_settled(limiter, still, tolerance)) {
       check(spring.isZero(), "a settled stop holds no spring torque");
       break;
     }
   }
-  check(ticks >= 285, "10 Nm at 35 Nm/s takes about 286 ticks to ramp out, it took " + std::to_string(ticks));
+  // The first tick takes 0.15 Nm at once, the part that a step at the reference speed makes.
+  check(ticks >= 280, "9.85 Nm at 35 Nm/s takes about 281 ticks to ramp out, it took " + std::to_string(ticks));
   check(ticks < 2000, "the stop settles once the ramp ends");
   check(!stop_has_settled(limiter, Vector7d::Constant(0.2), tolerance), "a moving arm has not settled");
+}
+
+// Joint 1 as the DROID gains give it at the flange: 280 Nm/rad, so the 130 Nm/s cap binds above 0.46 rad/s.
+Matrix7d droid_stiffness() {
+  Matrix7d K = stiffness();
+  K(0, 0) = 280.0;
+  return K;
+}
+
+// Joint 1 runs toward a side at 1.4 rad/s with the reference 0.1 rad ahead, and the target turns back. The reference
+// returns at 1 rad/s, so the spring law turns 42 ms later. The sent spring torque turns within 3 ms of the law.
+void the_spring_torque_turns_with_the_law_when_the_arm_moves_faster_than_the_cap() {
+  const Matrix7d Kp = droid_stiffness();
+  const Matrix7d no_damping = Matrix7d::Zero();
+  const double dt = 1e-3;
+  const double arm_speed = 1.4;
+  SpringTorqueRateLimiter limiter(uniform(130.0));
+  Vector7d q = Vector7d::Constant(0.1);
+  Vector7d q_d = q;
+  impedance_torque(Kp, no_damping, q_d, q, Vector7d::Zero(), Vector7d::Zero(), limiter, LOOP_REFERENCE_SPEED, 0.0);
+  // Arm and reference run together, the reference 0.1 rad ahead on joint 1, until the spring torque is in.
+  q_d(0) += 0.1;
+  for (int tick = 0; tick < 1000; ++tick) {
+    q(0) += arm_speed * dt;
+    q_d(0) += arm_speed * dt;
+    impedance_torque(Kp, no_damping, q_d, q, Vector7d::Zero(), Vector7d::Zero(), limiter, LOOP_REFERENCE_SPEED, dt);
+  }
+  int law_turns = -1;
+  int sent_turns = -1;
+  for (int tick = 0; tick < 500 && sent_turns < 0; ++tick) {
+    q(0) += arm_speed * dt;
+    q_d(0) -= 1.0 * dt;
+    const Vector7d tau =
+        impedance_torque(Kp, no_damping, q_d, q, Vector7d::Zero(), Vector7d::Zero(), limiter, LOOP_REFERENCE_SPEED, dt);
+    const double sent = tau(0);
+    const double law = (Kp * (q_d - q))(0);
+    if (law_turns < 0 && law < 0.0) law_turns = tick;
+    if (sent < 0.0) sent_turns = tick;
+  }
+  check(law_turns >= 0 && sent_turns >= 0, "the spring torque does not turn");
+  check(sent_turns - law_turns <= 3, "the law turns at " + std::to_string(law_turns) + " ms, the sent torque at " +
+                                         std::to_string(sent_turns) + " ms");
+}
+
+// The reference speed cap already makes a smooth spring torque, so the rate cap must not slow the reference: at
+// 280 Nm/rad a reference at 1.5 rad/s changes the spring torque by 420 Nm/s, above the 130 Nm/s cap.
+void a_reference_at_its_speed_cap_changes_the_spring_torque_in_full() {
+  const Matrix7d Kp = droid_stiffness();
+  const double dt = 1e-3;
+  SpringTorqueRateLimiter limiter(uniform(130.0));
+  const Vector7d q = Vector7d::Constant(0.1);
+  Vector7d q_d = q;
+  limiter.limit(Kp, q_d, q, LOOP_REFERENCE_SPEED, 0.0);
+  for (int tick = 1; tick <= 300; ++tick) {
+    q_d += Vector7d::Constant(1.5 * dt);
+    const Vector7d spring = limiter.limit(Kp, q_d, q, LOOP_REFERENCE_SPEED, dt);
+    check((spring - Kp * (q_d - q)).cwiseAbs().maxCoeff() < 1e-9,
+          "tick " + std::to_string(tick) + " holds back spring torque from a reference at its speed cap");
+  }
+  check(!limiter.ramping(), "the limiter reports a ramp");
+}
+
+// A stop sets q_d = q: the spring torque toward the old reference ramps out at the cap, and the arm's own motion past
+// the stop point pulls back in full on top of it.
+void a_stop_of_a_moving_arm_ramps_out_the_old_spring_torque_at_the_cap() {
+  const Matrix7d Kp = droid_stiffness();
+  const double dt = 1e-3;
+  const double rate = 130.0;
+  const double arm_speed = 1.4;
+  SpringTorqueRateLimiter limiter(uniform(rate));
+  Vector7d q = Vector7d::Constant(0.1);
+  Vector7d q_d = q;
+  limiter.limit(Kp, q_d, q, LOOP_REFERENCE_SPEED, 0.0);
+  q_d(0) += 0.1;
+  Vector7d sent = Vector7d::Zero();
+  for (int tick = 0; tick < 1000; ++tick) {
+    q(0) += arm_speed * dt;
+    q_d(0) += arm_speed * dt;
+    sent = limiter.limit(Kp, q_d, q, LOOP_REFERENCE_SPEED, dt);
+  }
+  const double held = sent(0);
+  check(near(held, 28.0), "the arm runs with 28 Nm of spring torque on joint 1, not " + std::to_string(held));
+
+  q_d = q;  // the stop
+  // The first tick takes the part that a step at the reference speed makes at once.
+  const double at_once = 280.0 * 1.5 * dt;
+  int ticks = 1;
+  for (; ticks < 1000; ++ticks) {
+    q(0) += arm_speed * dt;
+    sent = limiter.limit(Kp, q_d, q, LOOP_REFERENCE_SPEED, dt);
+    const double left = std::max(held - at_once - rate * dt * ticks, 0.0);
+    const double law = (Kp * (q_d - q))(0);
+    check(std::abs(sent(0) - law - left) < 1e-9, "tick " + std::to_string(ticks) + " of the stop sends " +
+                                                      std::to_string(sent(0) - law) + " Nm over the law, not " +
+                                                      std::to_string(left));
+    if (left == 0.0) break;
+  }
+  check(ticks == 213, "27.58 Nm at 130 Nm/s ramps out in 213 ticks, not " + std::to_string(ticks));
+  check(!limiter.ramping(), "the ramp is over and the limiter still reports it");
 }
 
 const Vector7d REFERENCE_SPEED = (Vector7d() << 1.5, 1.5, 1.5, 1.5, 1.2, 1.0, 2.0).finished();
@@ -286,7 +398,8 @@ void a_tool_point_capped_move_reaches_the_target_bit_for_bit() {
 
 int main() {
   const std::vector<std::pair<const char*, std::function<void()>>> tests = {
-      {"a_target_step_ramps_the_spring_torque_at_the_cap_rate", a_target_step_ramps_the_spring_torque_at_the_cap_rate},
+      {"a_reference_jump_ramps_the_spring_torque_at_the_cap_rate",
+       a_reference_jump_ramps_the_spring_torque_at_the_cap_rate},
       {"a_target_on_the_first_tick_ramps_from_zero_spring_torque",
        a_target_on_the_first_tick_ramps_from_zero_spring_torque},
       {"damping_and_coriolis_pass_through_uncapped", damping_and_coriolis_pass_through_uncapped},
@@ -296,6 +409,12 @@ int main() {
        a_cap_change_mid_session_ramps_from_the_last_spring_torque},
       {"a_stop_with_a_still_arm_settles_only_once_the_spring_torque_ramps_to_zero",
        a_stop_with_a_still_arm_settles_only_once_the_spring_torque_ramps_to_zero},
+      {"the_spring_torque_turns_with_the_law_when_the_arm_moves_faster_than_the_cap",
+       the_spring_torque_turns_with_the_law_when_the_arm_moves_faster_than_the_cap},
+      {"a_reference_at_its_speed_cap_changes_the_spring_torque_in_full",
+       a_reference_at_its_speed_cap_changes_the_spring_torque_in_full},
+      {"a_stop_of_a_moving_arm_ramps_out_the_old_spring_torque_at_the_cap",
+       a_stop_of_a_moving_arm_ramps_out_the_old_spring_torque_at_the_cap},
       {"the_reference_moves_to_a_far_target_at_the_capped_speed_on_a_straight_line",
        the_reference_moves_to_a_far_target_at_the_capped_speed_on_a_straight_line},
       {"a_far_target_is_reached_exactly_when_the_slowest_joint_arrives",
