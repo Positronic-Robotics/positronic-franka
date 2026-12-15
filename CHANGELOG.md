@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.12] - 2026-12-15
+
 ### Fixed
 - `state()` reports `error = 1` when the running control loop has had no robot state for 100 ms after a tick. When the
   robot ends a motion, for example at a reflex, libfranka calls no callback until the robot reports why, after the
