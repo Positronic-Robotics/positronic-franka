@@ -57,7 +57,7 @@ constexpr double DEFAULT_MOVE_DEADLINE_S = 15.0;
 constexpr double DEFAULT_CONTROL_LINK_TIMEOUT_S = 10.0;
 // A running control loop with no robot state for this long after a tick has a motion that the robot ended. From the
 // first state of such a motion, libfranka calls no callback until the robot reports why, after the arm has stopped.
-constexpr std::chrono::milliseconds STALE_STATE_AFTER{50};
+constexpr std::chrono::milliseconds STALE_STATE_AFTER{100};
 // Within this distance of its target on every joint, rad, a reference that the speed scale of the box slows takes
 // the target. At 1 m from a joint it is 0.1 mm, inside the 1 mm path tolerance of the clip.
 constexpr double BOX_HOLD_TOLERANCE = 1e-4;

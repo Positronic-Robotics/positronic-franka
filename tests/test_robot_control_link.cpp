@@ -232,8 +232,8 @@ void a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move() {
   const auto st = robot.state();
   const GoalStatus status = robot.goal().status;
   link().resume();
-  check(st.error == 1, "a state 100 ms old reports an error");
-  check(contains(st.error_message, "no robot state for 0.05 s after a control tick"),
+  check(st.error == 1, "a state 200 ms old reports an error");
+  check(contains(st.error_message, "no robot state for 0.1 s after a control tick"),
         "the error names the missing state: " + st.error_message);
   check(status == GoalStatus::IN_FLIGHT, "the move stays in flight until libfranka ends the loop");
   check(wait_until([&] { return robot.state().error == 0; }), "the error goes when the loop ticks again");

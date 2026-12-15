@@ -182,7 +182,7 @@ PYBIND11_MODULE(_franka, m) {
       .def_property_readonly(
           "error",
           [](const positronic_franka::State& s) { return s.error; },
-          "1 if the robot reports an error flag, if the running control loop has had no robot state for 50 ms "
+          "1 if the robot reports an error flag, if the running control loop has had no robot state for 100 ms "
           "after a tick (the robot ended the motion, and q, dq and the pose are of that last tick), or if the "
           "control loop gets no robot state any more; else 0")
       .def_property_readonly(

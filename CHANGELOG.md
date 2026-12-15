@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
-- `state()` reports `error = 1` when the running control loop has had no robot state for 50 ms after a tick. When the
+- `state()` reports `error = 1` when the running control loop has had no robot state for 100 ms after a tick. When the
   robot ends a motion, for example at a reflex, libfranka calls no callback until the robot reports why, after the
   arm has stopped. In recorded episodes that took 0.07 to 1.2 s. In that time `state()` served the last state of the
   loop with `error = 0`, so `q`, `dq` and the pose read as live while the arm braked. The error message says that no
