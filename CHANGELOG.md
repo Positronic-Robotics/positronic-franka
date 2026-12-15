@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour.** Only the torque loop lets a pad past a side by the pad allowance of the side. The position loop
+  (`InternalImpedance`) is stiff, about 120 N per cm at the pad, so there each pad now stops at each side: its pad
+  allowance is at most 0. A pad margin, a negative allowance, stays in both loops. The joint target clip, the IK, the
+  plan check and the deepest pass of each loop use the guards of that loop.
+
+### Added
+- `WorkspaceBounds.touch_speed`, m/s (default 0.05, as before): the most speed at which a pad meets a side that it may
+  pass. The guards of the box use it. The hash of the bounds covers it, so the hash of every box changes.
+
 ## [0.12.13] - 2026-12-15
 
 ### Fixed

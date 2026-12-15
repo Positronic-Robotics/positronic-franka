@@ -55,14 +55,37 @@ inline ArmGuards make_arm_guards(const sk::ArmModel& model, const std::optional<
   no_self.self.pairs.clear();
   sk::ArmModel ik = placed;
   ik.chain = in_ik_joint_box(placed.chain);
+  sk::GuardParams params = fr3_guard_params();
+  if (bounds) params.touch_speed = bounds->touch_speed();
   ArmGuards guards;
-  guards.ik = std::make_shared<const sk::Guard>(ik, planes, fr3_guard_params());
-  if (bounds) guards.box = std::make_shared<const sk::Guard>(no_self, planes, fr3_guard_params());
+  guards.ik = std::make_shared<const sk::Guard>(ik, planes, params);
+  if (bounds) guards.box = std::make_shared<const sk::Guard>(no_self, planes, params);
   if (clip_self_collision)
-    guards.target = std::make_shared<const sk::Guard>(placed, planes, fr3_guard_params());
+    guards.target = std::make_shared<const sk::Guard>(placed, planes, params);
   else
     guards.target = guards.box;
   return guards;
+}
+
+// `bounds` with no pad past a side: a pad allowance above 0 becomes 0, and a pad margin stays.
+inline std::optional<WorkspaceBounds> with_no_pad_depth(const std::optional<WorkspaceBounds>& bounds) {
+  if (!bounds) return std::nullopt;
+  std::vector<Side> sides = bounds->sides();
+  for (Side& side : sides) side.pad_allowance = std::min(side.pad_allowance, 0.0);
+  return WorkspaceBounds(std::move(sides), bounds->base_pose(), bounds->touch_speed());
+}
+
+// The guards of each control loop for one box. The position loop is stiff, so there a pad stops at each side. The
+// torque loop lets a pad past a side by the pad allowance of the side.
+struct LoopGuards {
+  ArmGuards position;
+  ArmGuards torque;
+};
+
+inline LoopGuards make_loop_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,
+                                   bool clip_self_collision) {
+  return {make_arm_guards(model, with_no_pad_depth(bounds), clip_self_collision),
+          make_arm_guards(model, bounds, clip_self_collision)};
 }
 
 }  // namespace positronic_franka
