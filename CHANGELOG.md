@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.13] - 2026-12-15
+
 ### Fixed
 - In `SoftwareImpedance`, `max_spring_torque_rate` no longer slows the response of the spring to the arm's own motion.
   The cap acted on the change of the whole spring term `Kp (q_d - q)`. With joint 1 at 280 Nm/rad and the default
