@@ -33,12 +33,14 @@ inline const std::string SELF_COLLISION_KEY = "self";
 // How far a normal or a rotation may be from unit length or orthonormal.
 constexpr double WORKSPACE_BOUNDS_UNIT_TOLERANCE = 1e-6;
 
-// The sides of the workspace box and the pose of the arm base in the rig frame. The sides are kept in the order
-// of their names, so the hash does not depend on the order in which the caller gives them.
+// The sides of the workspace box, the pose of the arm base in the rig frame, and the touch speed: the most speed, m/s,
+// at which a pad that may pass a side meets it. The sides are kept in the order of their names, so the hash does not
+// depend on the order in which the caller gives them.
 class WorkspaceBounds {
  public:
-  explicit WorkspaceBounds(std::vector<Side> sides, const Eigen::Matrix4d& base_pose = Eigen::Matrix4d::Identity())
-      : sides_(std::move(sides)), base_pose_(base_pose) {
+  explicit WorkspaceBounds(std::vector<Side> sides, const Eigen::Matrix4d& base_pose = Eigen::Matrix4d::Identity(),
+                           double touch_speed = shared_kinematics::GuardParams{}.touch_speed)
+      : sides_(std::move(sides)), base_pose_(base_pose), touch_speed_(touch_speed) {
     std::sort(sides_.begin(), sides_.end(), [](const Side& a, const Side& b) { return a.name < b.name; });
     validate_();
     hash_ = compute_hash_();
@@ -47,7 +49,9 @@ class WorkspaceBounds {
   const std::vector<Side>& sides() const { return sides_; }
   // The arm base in the rig frame, T_rig_base.
   const Eigen::Matrix4d& base_pose() const { return base_pose_; }
-  // 16 hex digits of the 64-bit FNV-1a hash of the names, the kinds, every number of the sides, and the base pose.
+  double touch_speed() const { return touch_speed_; }
+  // 16 hex digits of the 64-bit FNV-1a hash of the names, the kinds, every number of the sides, the base pose, and the
+  // touch speed.
   const std::string& hash() const { return hash_; }
 
  private:
@@ -71,6 +75,8 @@ class WorkspaceBounds {
                            WORKSPACE_BOUNDS_UNIT_TOLERANCE &&
                        R.determinant() > 0.0;
     if (!rigid) throw std::invalid_argument("base_pose must be a finite rigid transform (4x4, last row 0 0 0 1)");
+    if (!std::isfinite(touch_speed_) || !(touch_speed_ > 0.0))
+      throw std::invalid_argument("the touch speed must be finite and more than 0");
   }
 
   std::string compute_hash_() const {
@@ -97,6 +103,7 @@ class WorkspaceBounds {
       number(side.rigid_allowance);
     }
     for (int i = 0; i < 16; ++i) number(base_pose_(i));
+    number(touch_speed_);
     static const char* digits = "0123456789abcdef";
     std::string out(16, '0');
     for (int i = 15; i >= 0; --i, h >>= 4) out[i] = digits[h & 0xf];
@@ -105,6 +112,7 @@ class WorkspaceBounds {
 
   std::vector<Side> sides_;
   Eigen::Matrix4d base_pose_;
+  double touch_speed_;
   std::string hash_;
 };
 

@@ -62,7 +62,7 @@ void the_hash_of_a_known_box_is_stable() {
   const std::string hash = WorkspaceBounds(desk_and_front()).hash();
   check(hash.size() == 16 && hash.find_first_not_of("0123456789abcdef") == std::string::npos,
         "the hash is not 16 hex digits: " + hash);
-  check(hash == "b18324065e351f39", "the hash of the known box changed: " + hash);
+  check(hash == "7d3bc42307bea570", "the hash of the known box changed: " + hash);
 }
 
 void the_hash_changes_with_every_name_kind_and_number() {
@@ -83,7 +83,15 @@ void the_hash_changes_with_every_name_kind_and_number() {
     change(sides, pose);
     hashes.insert(WorkspaceBounds(sides, pose).hash());
   }
-  check(hashes.size() == changes.size() + 1, "a change keeps the hash");
+  hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.02).hash());
+  check(hashes.size() == changes.size() + 2, "a change keeps the hash");
+}
+
+void the_touch_speed_of_a_box_is_that_of_the_core_unless_given() {
+  check(WorkspaceBounds(desk_and_front()).touch_speed() == shared_kinematics::GuardParams{}.touch_speed,
+        "the default touch speed is not that of the core");
+  check(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.02).touch_speed() == 0.02,
+        "the touch speed is not kept");
 }
 
 void a_negative_zero_hashes_as_zero() {
@@ -117,6 +125,9 @@ void a_bad_box_is_refused() {
   nan_pose(0, 3) = nan;
   for (const Eigen::Matrix4d& pose : {scaled, reflected, projective, nan_pose})
     check(refused([&] { WorkspaceBounds box(desk_and_front(), pose); }), "a base pose that is not rigid is taken");
+  for (const double speed : {0.0, -0.01, nan, inf})
+    check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), speed); }),
+          "a touch speed of " + std::to_string(speed) + " is taken");
 }
 
 void a_turned_and_moved_base_pose_is_taken() {
@@ -184,6 +195,24 @@ void bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs()
   const auto with_clip = positronic_franka::make_arm_guards(fr3_with_a_gripper_body(), bounds, true);
   check(with_clip.target->model().self.pairs.size() == 8 && with_clip.target->planes().size() == 2,
         "the clip does not check the self pairs and the box");
+}
+
+// The position loop is stiff, so each pad stops at a side there. The torque loop lets a pad past a side by its pad
+// allowance. A pad margin stays in both, and every guard takes the touch speed of the box.
+void the_position_loop_guards_stop_each_pad_at_a_side_and_the_torque_loop_guards_keep_its_depth() {
+  std::vector<Side> sides = desk_and_front();
+  sides[1].pad_allowance = -0.002;
+  const WorkspaceBounds bounds(sides, Eigen::Matrix4d::Identity(), 0.02);
+  const auto guards = positronic_franka::make_loop_guards(fr3_with_a_gripper_body(), bounds, true);
+  const std::vector<std::pair<const positronic_franka::ArmGuards*, double>> loops = {{&guards.position, 0.0},
+                                                                                       {&guards.torque, 0.006}};
+  for (const auto& [loop, desk_depth] : loops)
+    for (const auto* guard : {loop->ik.get(), loop->box.get(), loop->target.get()}) {
+      check(guard->planes()[0].pad_allowance == desk_depth, "a guard lets a pad past the desk by the wrong depth");
+      check(guard->planes()[1].pad_allowance == -0.002, "a guard drops the pad margin at the front");
+      check(guard->planes()[0].rigid_allowance == -0.005, "a guard changes the rigid margin");
+      check(guard->params().touch_speed == 0.02, "a guard does not take the touch speed of the box");
+    }
 }
 
 void the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own() {
@@ -257,6 +286,10 @@ int main() {
        the_self_collision_clip_checks_joint_targets_against_the_self_pairs},
       {"bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs",
        bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs},
+      {"the_touch_speed_of_a_box_is_that_of_the_core_unless_given",
+       the_touch_speed_of_a_box_is_that_of_the_core_unless_given},
+      {"the_position_loop_guards_stop_each_pad_at_a_side_and_the_torque_loop_guards_keep_its_depth",
+       the_position_loop_guards_stop_each_pad_at_a_side_and_the_torque_loop_guards_keep_its_depth},
       {"the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own",
        the_joint_target_guards_keep_the_fr3_joint_limits_and_the_ik_guard_its_own},
       {"with_bounds_a_joint_target_past_an_fr3_limit_stops_at_the_limit",

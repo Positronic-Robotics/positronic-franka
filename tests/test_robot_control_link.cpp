@@ -6,6 +6,7 @@
 //   ./test_robot_control_link
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1045,6 +1046,108 @@ void the_state_keeps_the_deepest_pass_past_a_floor() {
   robot.stop();
 }
 
+// The hand down, the flange 0.17 m over the base plane.
+constexpr std::array<double, 7> HAND_DOWN = {0.0, 0.2, 0.0, -2.2, 0.0, 2.4, 0.7853981633974483};
+
+// The FR3 with a gripper body that ends 45 mm above a pad point, so the pad can go a few cm past a desk.
+shared_kinematics::ArmModel fr3_with_pads_below_the_gripper() {
+  shared_kinematics::ArmModel model = positronic_franka::fr3_arm_model();
+  for (const auto& c : model.self.capsules) model.bodies.push_back({c, shared_kinematics::Role::kRigid, c.link > 2});
+  const int flange = positronic_franka::FR3_FLANGE_LINK;
+  model.bodies.push_back({{"gripper", flange, {0, 0, 0.01}, {0, 0, 0.08}, 0.03}, shared_kinematics::Role::kRigid});
+  model.bodies.push_back({{"pads", flange, {0, 0, 0.155}, {0, 0, 0.155}, 0.0}, shared_kinematics::Role::kPad});
+  return model;
+}
+
+// The distance of the pad point of fr3_with_pads_below_the_gripper() over the plane of `bounds` at `q`, m.
+double pad_height(const WorkspaceBounds& bounds, const Vector7d& q) {
+  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
+  model.self.pairs.clear();
+  for (const auto& row : shared_kinematics::Guard(model, bounds.sides()).distances(q).planes)
+    if (row.body == "pads") return row.distance;
+  throw Failure{"the model has no pad"};
+}
+
+// A desk 1 mm under the pad at HAND_DOWN, with a pad depth of 30 mm.
+WorkspaceBounds a_desk_under_the_pad(double touch_speed = shared_kinematics::GuardParams{}.touch_speed) {
+  const auto desk_at = [touch_speed](double d) {
+    return WorkspaceBounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), d, 0.03, -0.005}},
+                           Eigen::Matrix4d::Identity(), touch_speed);
+  };
+  const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
+  return desk_at(0.001 - pad_height(desk_at(0.0), hand_down));
+}
+
+// HAND_DOWN with joint 4 bent so that the pad goes `depth` m past the plane of a_desk_under_the_pad().
+Vector7d pad_past_the_desk(double depth) {
+  const WorkspaceBounds desk = a_desk_under_the_pad();
+  const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
+  Vector7d bent = hand_down;
+  bent(3) += 1e-4;
+  const double rate = (pad_height(desk, bent) - pad_height(desk, hand_down)) / 1e-4;
+  Vector7d q = hand_down;
+  q(3) -= (depth + 0.001) / rate;
+  const double past = -pad_height(desk, q);
+  check(std::abs(past - depth) < 0.003, "the pad goes " + std::to_string(past) + " m past the desk");
+  return q;
+}
+
+Robot robot_with_the_hand_down(const WorkspaceBounds& bounds, const positronic_franka::ControlMode& mode) {
+  link().reset();
+  link().place(HAND_DOWN);
+  return Robot("fake", franka::RealtimeConfig::kIgnore, 1.0, mode, TIMEOUT_S, bounds, false,
+               fr3_with_pads_below_the_gripper());
+}
+
+// The position loop is stiff, so its target stops the pad at the desk. The torque loop lets the pad go the pad depth.
+void a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only() {
+  const Vector7d target = pad_past_the_desk(0.02);
+  {
+    Robot robot = robot_with_the_hand_down(a_desk_under_the_pad(), InternalImpedance{});
+    robot.set_target_joints(target);
+    const double height = pad_height(a_desk_under_the_pad(), *robot.state().committed_target);
+    check(std::abs(height) < positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE,
+          "in the position loop the committed pad is " + std::to_string(height) + " m over the desk");
+    check(robot.state().guard.bindings.count("desk") == 1, "in the position loop the desk does not bind");
+    robot.stop();
+  }
+  Robot robot = robot_with_the_hand_down(a_desk_under_the_pad(), SoftwareImpedance{});
+  robot.set_target_joints(target);
+  check(*robot.state().committed_target == target, "in the torque loop the guard cuts a target in the pad depth");
+  robot.stop();
+}
+
+// The fastest that the reference takes the pad down past the desk in the first second of a torque-loop move, m/s.
+double fastest_pad_speed_past_the_desk(double touch_speed) {
+  const WorkspaceBounds desk = a_desk_under_the_pad(touch_speed);
+  Robot robot = robot_with_the_hand_down(desk, SoftwareImpedance{});
+  robot.set_target_joints(pad_past_the_desk(0.02));
+  std::vector<std::pair<double, double>> heights;
+  check(wait_until([&] {
+          const auto st = robot.state();
+          heights.emplace_back(st.time, pad_height(desk, st.q_d));
+          return st.time >= 1.0;
+        }, milliseconds(60000)),
+        "the loop does not tick for 1 s");
+  robot.stop();
+  double fastest = 0.0;
+  for (std::size_t i = 1; i < heights.size(); ++i) {
+    const double dt = heights[i].first - heights[i - 1].first;
+    if (dt > 0.0 && heights[i].second < 0.0)
+      fastest = std::max(fastest, (heights[i - 1].second - heights[i].second) / dt);
+  }
+  check(heights.back().second < -0.005, "the pad does not go past the desk");
+  return fastest;
+}
+
+// Past the desk the torque loop takes the pad down no faster than the touch speed of the box.
+void past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box() {
+  const double slow = fastest_pad_speed_past_the_desk(0.02);
+  check(slow <= 0.02 * 1.02, "at a touch speed of 2 cm/s the pad goes down at " + std::to_string(slow) + " m/s");
+  const double fast = fastest_pad_speed_past_the_desk(0.05);
+  check(fast > 0.03, "at a touch speed of 5 cm/s the pad goes down at " + std::to_string(fast) + " m/s");
+}
+
 // Moves joint 1 under software impedance with the tool point capped at `max_tool_point_speed` m/s, and returns
 // the joint 1 reference speed, rad/s, over the first 200 ms or more.
 double joint_1_reference_speed_under_tool_point_cap(double max_tool_point_speed) {
@@ -1188,6 +1291,10 @@ int main() {
       {"with_bounds_a_tick_of_the_torque_loop_allocates_nothing",
        with_bounds_a_tick_of_the_torque_loop_allocates_nothing},
       {"the_state_keeps_the_deepest_pass_past_a_floor", the_state_keeps_the_deepest_pass_past_a_floor},
+      {"a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only",
+       a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only},
+      {"past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box",
+       past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box},
       {"the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster",
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
       {"a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge",

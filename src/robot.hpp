@@ -275,7 +275,7 @@ class Robot {
         clip_joint_targets_self_collision_(clip_joint_targets_self_collision),
         arm_model_(arm_model ? std::move(*arm_model) : fr3_arm_model()),
         workspace_bounds_(std::move(workspace_bounds)),
-        guards_(make_arm_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_)),
+        guards_(make_loop_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_)),
         guard_counts_(workspace_bounds_) {
     model_ = std::make_unique<franka::Model>(robot_->loadModel());
     // Force-apply: the equality guard in set_control_mode must not skip pushing k_theta when the
@@ -352,7 +352,7 @@ class Robot {
   void set_workspace_bounds(const std::optional<WorkspaceBounds>& bounds) {
     if (!at_rest_())
       throw std::runtime_error("workspace bounds change only at rest: a move is in flight or the arm moves");
-    ArmGuards guards = make_arm_guards(arm_model_, bounds, clip_joint_targets_self_collision_);
+    LoopGuards guards = make_loop_guards(arm_model_, bounds, clip_joint_targets_self_collision_);
     std::lock_guard<std::mutex> lk(guard_mutex_);
     workspace_bounds_ = bounds;
     guards_ = std::move(guards);
@@ -624,7 +624,7 @@ private:
             last_state_ = st;
           }
           const std::uint64_t seen = guard.version;
-          refresh_loop_guard_(guard);
+          refresh_loop_guard_(guard, &LoopGuards::position);
           // New guards start at full speed, with no side that slowed the plan.
           if (guard.version != seen) {
             slowed_by.reset();
@@ -750,7 +750,7 @@ private:
             ref = target = q;
           }
 
-          refresh_loop_guard_(guard);
+          refresh_loop_guard_(guard, &LoopGuards::torque);
           std::optional<Vector7d> checked_from;
           if (!stopping && has_target_.load()) {
             std::lock_guard<std::mutex> lk(target_mutex_);
@@ -1058,9 +1058,10 @@ private:
     return out;
   }
 
+  // The guards of the loop of the control mode in force.
   ArmGuards guards_snapshot_() {
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    return guards_;
+    return std::holds_alternative<SoftwareImpedance>(control_mode_) ? guards_.torque : guards_.position;
   }
 
   // What a control loop takes from the guards, and the storage of its box calls, which it reuses at each tick.
@@ -1075,12 +1076,12 @@ private:
     sk::Distances rows;
   };
 
-  // Gives a control loop the guards in force when set_workspace_bounds changed them since it last looked.
-  void refresh_loop_guard_(LoopGuard& guard) {
+  // Gives a control loop the guards of its `loop` in force when set_workspace_bounds changed them since it last looked.
+  void refresh_loop_guard_(LoopGuard& guard, ArmGuards LoopGuards::*loop) {
     if (guards_version_.load() == guard.version) return;
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    guard.box = guards_.box;
-    guard.target = guards_.target;
+    guard.box = (guards_.*loop).box;
+    guard.target = (guards_.*loop).target;
     guard.version = guards_version_.load();
   }
 
@@ -1292,7 +1293,7 @@ private:
   // rest or by the caller of set_target_joints.
   std::mutex guard_mutex_;
   std::optional<WorkspaceBounds> workspace_bounds_;
-  ArmGuards guards_;
+  LoopGuards guards_;
   // Counts the changes of guards_, so a control loop takes a new box guard without a lock on each tick.
   std::atomic<std::uint64_t> guards_version_{1};
   GuardCounts guard_counts_;
