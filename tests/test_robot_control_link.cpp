@@ -214,9 +214,40 @@ void a_longer_timeout_does_not_flag_a_shorter_stall() {
   std::this_thread::sleep_for(milliseconds(50));
   link().pause();
   std::this_thread::sleep_for(milliseconds(600));
-  check(robot.state().error == 0, "a 0.6 s stall is inside a 1 s timeout");
-  check(robot.goal().status == GoalStatus::IN_FLIGHT, "the move is still in flight");
+  const auto st = robot.state();
+  const GoalStatus status = robot.goal().status;
   link().resume();
+  check(!contains(st.error_message, "link to the robot is lost"), "a 0.6 s stall is inside a 1 s timeout");
+  check(status == GoalStatus::IN_FLIGHT, "the move is still in flight");
+  robot.stop();
+}
+
+// The pause stands for libfranka waiting for the reason of a motion that the robot ended, as at a reflex.
+void a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move() {
+  Robot robot = make_robot(10.0);
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.5));
+  std::this_thread::sleep_for(milliseconds(50));
+  link().pause();
+  std::this_thread::sleep_for(2 * positronic_franka::STALE_STATE_AFTER);
+  const auto st = robot.state();
+  const GoalStatus status = robot.goal().status;
+  link().resume();
+  check(st.error == 1, "a state 200 ms old reports an error");
+  check(contains(st.error_message, "no robot state for 0.1 s after a control tick"),
+        "the error names the missing state: " + st.error_message);
+  check(status == GoalStatus::IN_FLIGHT, "the move stays in flight until libfranka ends the loop");
+  check(wait_until([&] { return robot.state().error == 0; }), "the error goes when the loop ticks again");
+  robot.stop();
+}
+
+void a_loop_that_waits_for_its_first_tick_reports_no_error() {
+  Robot robot = make_robot(10.0);
+  link().pause();
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.3));
+  std::this_thread::sleep_for(3 * positronic_franka::STALE_STATE_AFTER);
+  const auto st = robot.state();
+  link().resume();
+  check(st.error == 0, "a loop that waits for its first state reports no error: " + st.error_message);
   robot.stop();
 }
 
@@ -1100,6 +1131,9 @@ int main() {
       {"a_loop_that_resumes_after_state_reported_the_stall_brakes",
        a_loop_that_resumes_after_state_reported_the_stall_brakes},
       {"a_longer_timeout_does_not_flag_a_shorter_stall", a_longer_timeout_does_not_flag_a_shorter_stall},
+      {"a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move",
+       a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move},
+      {"a_loop_that_waits_for_its_first_tick_reports_no_error", a_loop_that_waits_for_its_first_tick_reports_no_error},
       {"a_repeated_target_after_arrival_is_reached_again", a_repeated_target_after_arrival_is_reached_again},
       {"a_state_read_carries_the_mode_of_the_arm", a_state_read_carries_the_mode_of_the_arm},
       {"a_state_read_during_a_move_carries_the_mode_of_the_control_tick",

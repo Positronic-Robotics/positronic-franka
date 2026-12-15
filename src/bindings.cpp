@@ -182,11 +182,14 @@ PYBIND11_MODULE(_franka, m) {
       .def_property_readonly(
           "error",
           [](const positronic_franka::State& s) { return s.error; },
-          "1 if the robot reports an error flag, or if the control loop gets no robot state any more; else 0")
+          "1 if the robot reports an error flag, if the running control loop has had no robot state for 100 ms "
+          "after a tick (the robot ended the motion, and q, dq and the pose are of that last tick), or if the "
+          "control loop gets no robot state any more; else 0")
       .def_property_readonly(
           "error_message",
           [](const positronic_franka::State& s) { return s.error_message; },
-          "String representation of current error flags, e.g. '[cartesian_reflex]', and the lost control link")
+          "String representation of current error flags, e.g. '[cartesian_reflex]', the missing robot state, and "
+          "the lost control link")
       .def_property_readonly(
           "robot_mode",
           [](const positronic_franka::State& s) { return s.robot_mode; },
