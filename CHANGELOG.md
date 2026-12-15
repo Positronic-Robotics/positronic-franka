@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.14] - 2026-12-15
+
 ### Changed
 - **Behaviour.** Only the torque loop lets a pad past a side by the pad allowance of the side. The position loop
   (`InternalImpedance`) is stiff, about 120 N per cm at the pad, so there each pad now stops at each side: its pad
