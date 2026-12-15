@@ -1189,11 +1189,8 @@ private:
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
   }
 
-  // The step of the torque-loop reference from `ref` to `next`, cut short so that no pad past a side presses with more
-  // than the press cap. Where the measured arm holds a pad past a side, the spring of the law presses it with about
-  // k (g . (q - ref)): g is the gradient of the distance of the pad to the side, and k = 1 / (g^T Kp^-1 g) is the
-  // stiffness of the law along g. A step that takes the press past the cap stops at the cap, and a reference past the
-  // cap holds, until the arm follows. A step away from the side is not cut. Reads the rows of record_deepest_.
+  // The step from `ref` to `next`, cut so that the spring press k (g . (q - ref)), k = 1 / (g^T Kp^-1 g), of no pad
+  // past a side goes over the press cap. Reads the rows of record_deepest_.
   Vector7d cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
                           const Matrix7d& Kp) {
     const Eigen::LDLT<Matrix7d> spring(Kp);
