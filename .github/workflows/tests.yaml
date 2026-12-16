@@ -145,6 +145,45 @@ jobs:
           PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
             PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_arm_model_from fr3.urdf
 
+  bindings-gil:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      - uses: astral-sh/setup-uv@v5
+
+      # The module imports numpy when it loads.
+      - name: Install numpy
+        run: |
+          uv venv --python 3.11
+          uv pip install --python .venv/bin/python numpy
+
+      # The test embeds the Python of the venv and builds the bindings on the fake libfranka in tests/fake_franka, so
+      # it needs no libfranka.
+      - name: Run the bindings GIL tests
+        run: |
+          for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
+            g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
+          done
+          py=.venv/bin/python
+          include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+          libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -fvisibility=hidden -I tests/fake_franka -I src \
+            -I shared-kinematics/include -I external/ruckig/include \
+            -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
+            tests/test_bindings_gil.cpp *.o -o test_bindings_gil -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
+          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_bindings_gil
+
   plan-check:
     runs-on: ubuntu-latest
     steps:
