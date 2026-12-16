@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.15] - 2026-12-16
+
 ### Fixed
 - The calls that wait for an answer of the control box release the GIL while they wait: the `Robot` constructor,
   `set_control_mode`, `set_collision_behavior`, `set_load`, `stop`, `recover_from_errors` and `get_robot_model`.
