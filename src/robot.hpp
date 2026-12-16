@@ -464,8 +464,8 @@ class Robot {
       }
       loop_watch_.start();
       control_running_.store(true);
-      // Snapshot the mode here: the caller is GIL-serialized with set_control_mode, while the thread
-      // body would race a concurrent gains handoff writing control_mode_.
+      // Snapshot the mode here: callers are serialized, so set_control_mode does not run now, while the
+      // thread body would race a concurrent gains handoff writing control_mode_.
       const ControlMode mode = control_mode_;
       try {
         control_thread_ = std::thread([this, mode] {
@@ -1322,8 +1322,7 @@ private:
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> has_target_{false};
 
-  // The move in flight. Assumes serialized callers (the bindings hold the GIL for the whole
-  // publish); concurrent C++ callers are not supported.
+  // The move in flight. Assumes serialized callers; concurrent callers are not supported.
   std::mutex goal_mutex_;
   GoalStatus goal_status_ = GoalStatus::NONE;
   std::string goal_error_;
@@ -1341,7 +1340,7 @@ private:
 
   const double relative_dynamics_factor_{1.0};
   // Read when a motion command starts the loop; the running loop never reads it — a software gains
-  // change reaches the loop via new_gains_. Callers are serialized by the Python GIL.
+  // change reaches the loop via new_gains_. Assumes serialized callers.
   ControlMode control_mode_;
   std::mutex target_mutex_;
   Vector7d target_q_ = Vector7d::Zero();

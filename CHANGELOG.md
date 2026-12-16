@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- The calls that wait for an answer of the control box release the GIL while they wait: the `Robot` constructor,
+  `set_control_mode`, `set_collision_behavior`, `set_load`, `stop`, `recover_from_errors` and `get_robot_model`.
+  libfranka sets no deadline on that wait. Before, a control box that did not answer stopped every Python thread of
+  the process until the connection broke. A caller can now put its own deadline on such a call from another thread.
+  Call one `Robot` from one thread at a time.
+
 ## [0.12.14] - 2026-12-15
 
 ### Changed

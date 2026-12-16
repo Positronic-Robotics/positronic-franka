@@ -10,6 +10,10 @@
 namespace py = pybind11;
 namespace sk = shared_kinematics;
 
+// For a call that waits for an answer of the control box: libfranka sets no deadline on that wait, so the call holds
+// no GIL while it runs, and the other Python threads run on.
+using releases_gil = py::call_guard<py::gil_scoped_release>;
+
 PYBIND11_MODULE(_franka, m) {
   m.doc() = "Franka robot driver";
 
@@ -246,13 +250,18 @@ PYBIND11_MODULE(_franka, m) {
           "The target (7,) of the last joint move after the guard, or where a brake before a side stops it. None "
           "before the first move");
 
-  py::class_<positronic_franka::Robot>(m, "Robot")
+  py::class_<positronic_franka::Robot>(m, "Robot",
+                                      "A connection to one arm. The constructor, set_control_mode, "
+                                      "set_collision_behavior, set_load, stop, recover_from_errors and get_robot_model "
+                                      "wait for an answer of the control box and release the GIL while they wait. "
+                                      "Call one Robot from one thread at a time")
       .def(py::init([](const std::string& ip, franka::RealtimeConfig realtime_config, double relative_dynamics_factor,
                        const positronic_franka::ControlMode& control_mode, double control_link_timeout_s,
                        std::optional<positronic_franka::WorkspaceBounds> workspace_bounds,
                        bool clip_joint_targets_self_collision, const py::object& arm_model) {
              std::optional<sk::ArmModel> model;
              if (!arm_model.is_none()) model = positronic_franka::arm_model_from(arm_model);
+             py::gil_scoped_release release;
              return std::make_unique<positronic_franka::Robot>(
                  ip, realtime_config, relative_dynamics_factor, control_mode, control_link_timeout_s,
                  std::move(workspace_bounds), clip_joint_targets_self_collision, std::move(model));
@@ -279,7 +288,7 @@ PYBIND11_MODULE(_franka, m) {
            "rest: raises RuntimeError while a move is in flight or the arm moves")
       .def_property_readonly("workspace_bounds", &positronic_franka::Robot::workspace_bounds,
                              "The WorkspaceBounds in force, or None")
-      .def("set_control_mode", &positronic_franka::Robot::set_control_mode,
+      .def("set_control_mode", &positronic_franka::Robot::set_control_mode, releases_gil(),
            py::arg("mode"),
            "Apply a control mode (InternalImpedance | SoftwareImpedance): an equal mode is a no-op; a "
            "gains-only SoftwareImpedance change reaches the running torque loop without interrupting "
@@ -381,18 +390,18 @@ PYBIND11_MODULE(_franka, m) {
           py::arg("lower_force_threshold_acceleration"),
           py::arg("upper_force_threshold_acceleration"),
           py::arg("lower_force_threshold_nominal"),
-          py::arg("upper_force_threshold_nominal"),
+          py::arg("upper_force_threshold_nominal"), releases_gil(),
           "Set torque (7,) and force (6,) thresholds for accel/nominal and lower/upper")
-      .def("set_load", &positronic_franka::Robot::set_load,
+      .def("set_load", &positronic_franka::Robot::set_load, releases_gil(),
            py::arg("mass"), py::arg("F_x_Cload"), py::arg("I_x_Cload"),
            "Set tool load: mass [kg], center of mass (3,), inertia (row-major 3x3)")
-      .def("stop", &positronic_franka::Robot::stop,
+      .def("stop", &positronic_franka::Robot::stop, releases_gil(),
            "Ramp motion to a halt and join the joint control thread; a later set_target_joints restarts it. "
            "Raises RuntimeError when the loop gets no robot state any more, because such a loop never ends")
-      .def("recover_from_errors", &positronic_franka::Robot::recover_from_errors,
+      .def("recover_from_errors", &positronic_franka::Robot::recover_from_errors, releases_gil(),
            "Stop active control and attempt libfranka automaticErrorRecovery(); returns True if cleared. "
            "Raises RuntimeError when the loop gets no robot state any more")
-      .def("get_robot_model", [](positronic_franka::Robot& r) { return r.getRobotModel(); },
+      .def("get_robot_model", [](positronic_franka::Robot& r) { return r.getRobotModel(); }, releases_gil(),
            "Return URDF of the robot: libfranka's model, which ends at the flange link where the pose and the "
            "IK are, and a link 'end_effector' appended at F_T_EE, the end-effector frame that Desk sets");
 }

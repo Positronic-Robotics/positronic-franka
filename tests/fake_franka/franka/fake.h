@@ -158,6 +158,7 @@ class Link {
     control_returns_ = 0;
     timing_ = false;
     callback_cpu_s_.clear();
+    recovery_held_ = false;
     cv_.notify_all();
   }
   // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
@@ -244,6 +245,31 @@ class Link {
   RobotState state() {
     std::lock_guard<std::mutex> lk(mutex_);
     return state_;
+  }
+  // From now on a recovery waits inside the call, as one does when the control box does not answer, until
+  // release_recovery() or the next reset.
+  void hold_recovery() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    recovery_held_ = true;
+  }
+  void release_recovery() {
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      recovery_held_ = false;
+    }
+    cv_.notify_all();
+  }
+  // Whether a recovery waits inside the call now.
+  bool recovery_waits() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return recovery_waits_;
+  }
+  void recover() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    recovery_waits_ = recovery_held_;
+    cv_.wait(lk, [this] { return !recovery_held_; });
+    recovery_waits_ = false;
+    state_.robot_mode = RobotMode::kIdle;
   }
   int control_returns() {
     std::lock_guard<std::mutex> lk(mutex_);
@@ -340,6 +366,8 @@ class Link {
   bool in_callback_ = false;
   int control_returns_ = 0;
   bool timing_ = false;
+  bool recovery_held_ = false;
+  bool recovery_waits_ = false;
   std::vector<double> callback_cpu_s_;
 };
 
@@ -362,7 +390,7 @@ class Robot {
     fake::link().run<Torques>(callback);
   }
   void setJointImpedance(const std::array<double, 7>&) {}
-  void automaticErrorRecovery() { fake::link().set_mode(RobotMode::kIdle); }
+  void automaticErrorRecovery() { fake::link().recover(); }
   void setCollisionBehavior(const std::array<double, 7>&, const std::array<double, 7>&, const std::array<double, 7>&,
                             const std::array<double, 7>&, const std::array<double, 6>&, const std::array<double, 6>&,
                             const std::array<double, 6>&, const std::array<double, 6>&) {}
