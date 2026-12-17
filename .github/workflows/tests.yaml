@@ -13,6 +13,8 @@ env:
   LIBFRANKA_VERSION: 0.15.3
 
 jobs:
+  # The tests include Eigen as a system header (-isystem). -Werror then applies to the code of this repository,
+  # not to the warnings in the Eigen headers.
   desk:
     runs-on: ubuntu-latest
     steps:
@@ -30,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
       - name: Fetch the libfranka rate limiting header
@@ -42,7 +44,7 @@ jobs:
       # The impedance law needs Eigen and one libfranka header, so this test runs without the libfranka library.
       - name: Run the impedance law tests
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I src -I libfranka/include $(pkg-config --cflags eigen3) \
+          g++ -std=c++17 -Wall -Wextra -Werror -I src -I libfranka/include -isystem /usr/include/eigen3 \
             tests/test_impedance_law.cpp -o test_impedance_law
           ./test_impedance_law
 
@@ -52,7 +54,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
+
+      # The pose IK and the robot run on the shared kinematics core, at the commit in shared_kinematics.ref.
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
 
       # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
       - name: Fetch the libfranka rate limiting header
@@ -64,7 +70,8 @@ jobs:
       # The pose IK takes the kinematics as an argument, so this test runs on FR3 kinematics without the libfranka library.
       - name: Run the pose IK tests
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I src -I libfranka/include $(pkg-config --cflags eigen3) \
+          g++ -std=c++17 -Wall -Wextra -Werror -I src -I libfranka/include -I shared-kinematics/include \
+            -isystem /usr/include/eigen3 \
             tests/test_pose_ik.cpp -o test_pose_ik
           ./test_pose_ik
 
@@ -76,7 +83,7 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
       # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
       - name: Fetch the libfranka rate limiting header
@@ -93,7 +100,8 @@ jobs:
           for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
             g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
           done
-          g++ -std=c++20 -Wall -Wextra -Werror -I src -I libfranka/include -I external/ruckig/include $(pkg-config --cflags eigen3) \
+          g++ -std=c++20 -Wall -Wextra -Werror -I src -I libfranka/include -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
             tests/test_trajectory_generator.cpp *.o -o test_trajectory_generator
           ./test_trajectory_generator
 
@@ -108,6 +116,150 @@ jobs:
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -I src tests/test_control_loop_watch.cpp -o test_control_loop_watch
           ./test_control_loop_watch
 
+  workspace-bounds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
+      - name: Fetch the libfranka rate limiting header
+        run: |
+          mkdir -p libfranka/include/franka
+          curl -fsSL "https://raw.githubusercontent.com/frankarobotics/libfranka/${LIBFRANKA_VERSION}/include/franka/rate_limiting.h" \
+            -o libfranka/include/franka/rate_limiting.h
+
+      # The workspace box and its guards need Eigen, the shared kinematics core and one libfranka header, so this test
+      # runs without the libfranka library.
+      - name: Run the workspace bounds tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I src -I libfranka/include -I shared-kinematics/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_workspace_bounds.cpp -o test_workspace_bounds
+          ./test_workspace_bounds
+
+  arm-model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: |
+          .github/scripts/fetch-shared-kinematics.sh
+          git -C shared-kinematics show HEAD:data/fr3.urdf > fr3.urdf
+
+      - uses: astral-sh/setup-uv@v5
+
+      # The test reads models that the shared-kinematics package builds. 0.1.5 is the last package before
+      # shared_kinematics.ref, which adds Guard::check_values and the Guard calls that take a Scratch, with no change to
+      # the Python binding.
+      - name: Install the shared-kinematics package
+        run: |
+          uv venv --python 3.11
+          uv pip install --python .venv/bin/python shared-kinematics==0.1.5
+
+      # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
+      - name: Fetch the libfranka rate limiting header
+        run: |
+          mkdir -p libfranka/include/franka
+          curl -fsSL "https://raw.githubusercontent.com/frankarobotics/libfranka/${LIBFRANKA_VERSION}/include/franka/rate_limiting.h" \
+            -o libfranka/include/franka/rate_limiting.h
+
+      # The test embeds the Python of the venv and needs one libfranka header, not the libfranka library.
+      - name: Run the arm model tests
+        run: |
+          py=.venv/bin/python
+          include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+          libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden -I src -I libfranka/include \
+            -I shared-kinematics/include -isystem external/pybind11/include -isystem "$include" \
+            -isystem /usr/include/eigen3 \
+            tests/test_arm_model_from.cpp -o test_arm_model_from -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
+          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_arm_model_from fr3.urdf
+
+  bindings-gil:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      - uses: astral-sh/setup-uv@v5
+
+      # The module imports numpy when it loads.
+      - name: Install numpy
+        run: |
+          uv venv --python 3.11
+          uv pip install --python .venv/bin/python numpy
+
+      # The test embeds the Python of the venv and builds the bindings on the fake libfranka in tests/fake_franka, so
+      # it needs no libfranka.
+      - name: Run the bindings GIL tests
+        run: |
+          for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
+            g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
+          done
+          py=.venv/bin/python
+          include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+          libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -fvisibility=hidden -I tests/fake_franka -I src \
+            -I shared-kinematics/include -I external/ruckig/include \
+            -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
+            tests/test_bindings_gil.cpp *.o -o test_bindings_gil -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
+          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_bindings_gil
+
+  plan-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      # impedance_law.hpp takes the FR3 joint speed limit from this header-only part of libfranka.
+      - name: Fetch the libfranka rate limiting header
+        run: |
+          mkdir -p libfranka/include/franka
+          curl -fsSL "https://raw.githubusercontent.com/frankarobotics/libfranka/${LIBFRANKA_VERSION}/include/franka/rate_limiting.h" \
+            -o libfranka/include/franka/rate_limiting.h
+
+      # The position-loop plan check needs Eigen, the vendored Ruckig, the shared kinematics core and one libfranka
+      # header, so this test runs without the libfranka library.
+      - name: Run the plan check tests
+        run: |
+          for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
+            g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
+          done
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I src -I libfranka/include -I shared-kinematics/include \
+            -I external/ruckig/include -isystem /usr/include/eigen3 \
+            tests/test_plan_check.cpp *.o -o test_plan_check
+          ./test_plan_check
+
   robot-control-link:
     runs-on: ubuntu-latest
     steps:
@@ -116,17 +268,39 @@ jobs:
           submodules: recursive
 
       - name: Install Eigen
-        run: sudo apt-get update && sudo apt-get install -y libeigen3-dev
+        run: .github/scripts/install-eigen.sh
 
-      # Robot runs on the fake libfranka in tests/fake_franka, so this test needs Eigen and the vendored Ruckig only.
+      # The pose IK and the robot run on the shared kinematics core, at the commit in shared_kinematics.ref.
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      # Robot runs on the fake libfranka in tests/fake_franka, so this test needs Eigen, the vendored Ruckig and the
+      # shared kinematics core only. A test times the control ticks, so the build is optimized as the extension is.
       - name: Run the robot control link tests
         run: |
           for f in $(ls external/ruckig/src/ruckig/*.cpp | grep -v -e cloud_client -e python); do
             g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
           done
-          g++ -std=c++20 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I external/ruckig/include \
-            $(pkg-config --cflags eigen3) tests/test_robot_control_link.cpp *.o -o test_robot_control_link
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_robot_control_link.cpp *.o -o test_robot_control_link
           ./test_robot_control_link
+
+      # Once with realtime priority refused, then at an RLIMIT_RTPRIO of 80, as a unit that allows only the control
+      # thread its priority, and of 99, where the fake libfranka raises the thread that builds the Robot. prlimit sets
+      # the limit of this step's shell, and the test inherits it.
+      - name: Run the thread scheduling tests
+        run: |
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_thread_scheduling.cpp *.o -o test_thread_scheduling
+          ./test_thread_scheduling refused
+          sudo prlimit --pid $$ --rtprio=80:80
+          ./test_thread_scheduling allowed
+          sudo prlimit --pid $$ --rtprio=99:99
+          ./test_thread_scheduling allowed
 
   # The extension builds against the libfranka on the machine, so it is built here against each supported libfranka.
   # Ubuntu 24.04 is the system of the README; Ubuntu 22.04 is the system of the positronic hardware image.

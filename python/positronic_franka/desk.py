@@ -244,8 +244,13 @@ class Desk:
         raise TimeoutError(f'Brakes did not reach {state!r} within {_BRAKE_TIMEOUT_SEC}s')
 
     def open_brakes(self) -> None:
+        started = time.monotonic()
         self._request('POST', '/desk/api/joints/unlock', timeout=_BRAKE_OP_TIMEOUT_SEC)
+        posted = time.monotonic()
         self._wait_for_brakes('Unlocked')
+        logger.info(
+            'Desk unlocked the brakes: POST %.1f s, brake state %.1f s', posted - started, time.monotonic() - posted
+        )
 
     def close_brakes(self) -> None:
         self._request('POST', '/desk/api/joints/lock', timeout=_BRAKE_OP_TIMEOUT_SEC)

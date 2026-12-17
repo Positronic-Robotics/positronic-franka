@@ -1,22 +1,39 @@
 #pragma once
 
 // A stand-in for the part of libfranka that src/robot.hpp uses. The control call ticks at 1 ms on a
-// joint model with no dynamics, and a test can pause it inside the call, as a lost link does.
+// joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
+// The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
+// A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
+// The Robot constructor raises the calling thread to the top SCHED_FIFO priority where the process may, as libfranka
+// 0.21 does with kIgnore.
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
+
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+
+#include <Eigen/Geometry>
 
 namespace franka {
 
 enum class RealtimeConfig { kEnforce, kIgnore };
 enum class Frame { kJoint1, kFlange, kEndEffector, kStiffness };
+enum class RobotMode { kOther, kIdle, kMove, kGuiding, kReflex, kUserStopped, kAutomaticErrorRecovery };
+enum class ControllerMode { kJointImpedance, kCartesianImpedance };
 
 class Duration {
  public:
@@ -52,6 +69,7 @@ struct RobotState {
   std::array<double, 6> K_F_ext_hat_K{};
   Duration time;
   Errors current_errors;
+  RobotMode robot_mode = RobotMode::kIdle;
 };
 
 struct Finishable {
@@ -68,10 +86,69 @@ struct Torques : Finishable {
   std::array<double, 7> tau_J{};
 };
 
+namespace fake {
+
+enum class Kinematics {
+  // pose is the state's O_T_EE, and joint 1 moves every frame 0.5 m/rad along x.
+  kConstant,
+  // pose and zeroJacobian are those of the FR3 flange at the state's q, for every frame.
+  kFr3,
+};
+
+inline std::atomic<Kinematics>& kinematics_setting() {
+  static std::atomic<Kinematics> setting{Kinematics::kConstant};
+  return setting;
+}
+
+inline Kinematics kinematics() { return kinematics_setting().load(); }
+
+// The FR3 flange pose and its zero Jacobian (linear rows first), column-major as libfranka's, from Franka's
+// modified DH parameters.
+struct Fr3Flange {
+  std::array<double, 16> pose;
+  std::array<double, 42> zero_jacobian;
+};
+
+inline Fr3Flange fr3_flange(const std::array<double, 7>& q) {
+  constexpr double kHalfPi = 1.57079632679489661923;
+  constexpr std::array<double, 8> a = {0, 0, 0, 0.0825, -0.0825, 0, 0.088, 0};
+  constexpr std::array<double, 8> d = {0.333, 0, 0.316, 0, 0.384, 0, 0, 0.107};
+  constexpr std::array<double, 8> alpha = {0, -kHalfPi, kHalfPi, kHalfPi, -kHalfPi, kHalfPi, kHalfPi, 0};
+  Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+  std::array<Eigen::Vector3d, 7> axis, origin;
+  for (int i = 0; i < 8; ++i) {
+    T = T * Eigen::AngleAxisd(alpha[i], Eigen::Vector3d::UnitX()) * Eigen::Translation3d(a[i], 0, 0) *
+        Eigen::AngleAxisd(i < 7 ? q[i] : 0.0, Eigen::Vector3d::UnitZ()) * Eigen::Translation3d(0, 0, d[i]);
+    if (i < 7) {
+      axis[i] = T.linear().col(2);
+      origin[i] = T.translation();
+    }
+  }
+  Fr3Flange out{};
+  Eigen::Map<Eigen::Matrix4d>(out.pose.data()) = T.matrix();
+  Eigen::Map<Eigen::Matrix<double, 6, 7>> J(out.zero_jacobian.data());
+  for (int i = 0; i < 7; ++i) {
+    J.block<3, 1>(0, i) = axis[i].cross(T.translation() - origin[i]);
+    J.block<3, 1>(3, i) = axis[i];
+  }
+  return out;
+}
+
+}  // namespace fake
+
 class Model {
  public:
-  std::array<double, 16> pose(Frame, const RobotState& s) const { return s.O_T_EE; }
-  std::array<double, 42> zeroJacobian(Frame, const RobotState&) const { return {}; }
+  std::array<double, 16> pose(Frame, const RobotState& s) const {
+    return fake::kinematics() == fake::Kinematics::kFr3 ? fake::fr3_flange(s.q).pose : s.O_T_EE;
+  }
+  // Column-major 6x7, as libfranka's. kConstant: joint 1 moves every frame 0.5 m/rad along x, and no joint turns it.
+  std::array<double, 42> zeroJacobian(Frame, const RobotState& s) const {
+    if (fake::kinematics() == fake::Kinematics::kFr3) return fake::fr3_flange(s.q).zero_jacobian;
+    std::array<double, 42> J{};
+    J[0] = JOINT_1_LEVER_ARM_M;
+    return J;
+  }
+  static constexpr double JOINT_1_LEVER_ARM_M = 0.5;
   std::array<double, 7> coriolis(const RobotState&) const { return {}; }
 };
 
@@ -91,14 +168,80 @@ inline std::array<double, 7> computeLowerLimitsJointVelocity(const std::array<do
 
 namespace fake {
 
+// Franka starts a joint trajectory with q = q_c and dq_c = 0 (Control Interface Specification, initial trajectory
+// requirements). A joint that moves at v while the first command holds still steps its speed by v in one 1 ms tick:
+// an acceleration of v / 1 ms, past the 10 rad/s^2 of FR3 when v > 0.01 rad/s.
+constexpr double MOTION_START_SPEED_LIMIT = 0.01;  // rad/s
+// The text of libfranka's exception when the robot stops a joint position motion at its start, as a rig logs it.
+constexpr const char* MOTION_START_REFLEX =
+    "libfranka: Move command aborted: motion aborted by reflex! "
+    "[\"joint_motion_generator_velocity_discontinuity\", \"joint_motion_generator_acceleration_discontinuity\"]";
+
 // The one link every fake Robot uses. A test pauses it to stand for a control call stuck in libfranka.
 class Link {
  public:
   void reset() {
     std::lock_guard<std::mutex> lk(mutex_);
+    kinematics_setting().store(Kinematics::kConstant);
     state_ = RobotState{};
     paused_ = false;
+    drift_ = {};
+    by_hand_ = false;
+    ticks_left_ = 0;
     control_returns_ = 0;
+    timing_ = false;
+    callback_cpu_s_.clear();
+    recovery_held_ = false;
+    motion_start_reflexes_ = 0;
+    position_loop_limits_rate_ = false;
+    control_call_scheduling_ = {SCHED_OTHER, 0};
+    cv_.notify_all();
+  }
+  // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
+  void place(const std::array<double, 7>& q) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.q = state_.q_d = q;
+    state_.dq = {};
+    follow_kinematics_();
+  }
+  // From now on the control call keeps the processor time of each callback, until the next reset.
+  void time_callbacks() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    timing_ = true;
+  }
+  // The processor time of each callback since time_callbacks(), s.
+  std::vector<double> callback_cpu_seconds() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return callback_cpu_s_;
+  }
+  // The kinematics of the model, until the next reset. With kFr3, O_T_EE follows q.
+  void use_kinematics(Kinematics kinematics) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    kinematics_setting().store(kinematics);
+    follow_kinematics_();
+  }
+  // Puts the arm in `mode`, as a reflex does, until a control call, a recovery or the next reset.
+  void set_mode(RobotMode mode) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.robot_mode = mode;
+  }
+  // Moves the joints at `dq` with no control call, as a hand guiding the arm does.
+  void guide(const std::array<double, 7>& dq) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.dq = dq;
+  }
+  // From now on each readOnce moves the joints by `step` after it reads them, as a hand that pushes the arm between two
+  // reads does, until the next reset.
+  void drift_on_read(const std::array<double, 7>& step) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    drift_ = step;
+  }
+  RobotState read_once() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const RobotState read = state_;
+    for (size_t i = 0; i < 7; ++i) state_.q[i] += drift_[i];
+    follow_kinematics_();
+    return read;
   }
   void pause() {
     std::lock_guard<std::mutex> lk(mutex_);
@@ -111,53 +254,201 @@ class Link {
     }
     cv_.notify_all();
   }
+  // From now on the control call ticks only when tick() lets it, until tick_freely() or the next reset.
+  // Waits for a callback in flight, so the next callback is the first that tick() lets run.
+  void tick_by_hand() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    by_hand_ = true;
+    ticks_left_ = 0;
+    cv_.wait(lk, [this] { return !in_callback_; });
+  }
+  void tick_freely() {
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      by_hand_ = false;
+      ticks_left_ = 0;
+    }
+    cv_.notify_all();
+  }
+  // Lets the control call tick `count` times, and returns when it has, or when the call has returned.
+  void tick(int count) {
+    std::unique_lock<std::mutex> lk(mutex_);
+    ticks_left_ += count;
+    cv_.notify_all();
+    cv_.wait(lk, [this] { return ticks_left_ == 0 || !in_control_; });
+    ticks_left_ = 0;
+  }
   RobotState state() {
     std::lock_guard<std::mutex> lk(mutex_);
     return state_;
+  }
+  // From now on a recovery waits inside the call, as one does when the control box does not answer, until
+  // release_recovery() or the next reset.
+  void hold_recovery() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    recovery_held_ = true;
+  }
+  void release_recovery() {
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      recovery_held_ = false;
+    }
+    cv_.notify_all();
+  }
+  // Whether a recovery waits inside the call now.
+  bool recovery_waits() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return recovery_waits_;
+  }
+  void recover() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    recovery_waits_ = recovery_held_;
+    cv_.wait(lk, [this] { return !recovery_held_; });
+    recovery_waits_ = false;
+    state_.robot_mode = RobotMode::kIdle;
   }
   int control_returns() {
     std::lock_guard<std::mutex> lk(mutex_);
     return control_returns_;
   }
+  // How many joint position calls ended at their start because the joints moved.
+  int motion_start_reflexes() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return motion_start_reflexes_;
+  }
+  // The limit_rate flag of the last joint position call. libfranka's rate limiter is its own code, so the fake keeps
+  // only the flag.
+  bool position_loop_limits_rate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return position_loop_limits_rate_;
+  }
+  // The scheduling policy and priority of the thread of the last control call.
+  std::pair<int, int> control_call_scheduling() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return control_call_scheduling_;
+  }
+
+  // A joint position call. It ends with MOTION_START_REFLEX, and the arm in Reflex, when a joint moves faster than
+  // MOTION_START_SPEED_LIMIT at its start.
+  void run_joint_positions(const std::function<JointPositions(const RobotState&, Duration)>& callback,
+                           bool limit_rate) {
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      position_loop_limits_rate_ = limit_rate;
+      for (const double speed : state_.dq) {
+        if (std::abs(speed) > MOTION_START_SPEED_LIMIT) {
+          ++motion_start_reflexes_;
+          state_.robot_mode = RobotMode::kReflex;
+          throw std::runtime_error(MOTION_START_REFLEX);
+        }
+      }
+    }
+    run<JointPositions>(callback);
+  }
 
   template <typename Command>
   void run(const std::function<Command(const RobotState&, Duration)>& callback) {
     Duration period(0);
+    InControl in_control(*this);
+    {
+      int policy = SCHED_OTHER;
+      sched_param param{};
+      pthread_getschedparam(pthread_self(), &policy, &param);
+      std::lock_guard<std::mutex> lk(mutex_);
+      control_call_scheduling_ = {policy, param.sched_priority};
+    }
     while (true) {
       RobotState tick;
+      // Whether tick() let this tick run; a switch to hand ticking during the callback counts no tick.
+      bool granted = false;
       {
         std::unique_lock<std::mutex> lk(mutex_);
-        cv_.wait(lk, [this] { return !paused_; });
+        cv_.wait(lk, [this] { return !paused_ && (!by_hand_ || ticks_left_ > 0); });
         tick = state_;
+        granted = by_hand_;
+        in_callback_ = true;
       }
+      const double started_s = thread_cpu_seconds_();
       const Command cmd = callback(tick, period);
+      const double took_s = thread_cpu_seconds_() - started_s;
+      bool by_hand = false;
       {
         std::lock_guard<std::mutex> lk(mutex_);
+        if (timing_) callback_cpu_s_.push_back(took_s);
         apply_(cmd);
         state_.time += Duration(1);
+        by_hand = by_hand_;
+        if (by_hand && granted) --ticks_left_;
+        in_callback_ = false;
       }
+      cv_.notify_all();
       if (cmd.motion_finished) break;
       period = Duration(1);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (!by_hand) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     std::lock_guard<std::mutex> lk(mutex_);
     ++control_returns_;
   }
 
  private:
+  // Marks the control call for tick(), and puts the arm in Move for the call and in Idle after it, also when the
+  // callback throws.
+  class InControl {
+   public:
+    explicit InControl(Link& link) : link_(link) {
+      std::lock_guard<std::mutex> lk(link_.mutex_);
+      link_.in_control_ = true;
+      link_.state_.robot_mode = RobotMode::kMove;
+    }
+    ~InControl() {
+      {
+        std::lock_guard<std::mutex> lk(link_.mutex_);
+        link_.in_control_ = false;
+        link_.in_callback_ = false;
+        link_.state_.robot_mode = RobotMode::kIdle;
+      }
+      link_.cv_.notify_all();
+    }
+
+   private:
+    Link& link_;
+  };
+
   void apply_(const JointPositions& cmd) {
     for (size_t i = 0; i < 7; ++i) {
       state_.dq[i] = (cmd.q[i] - state_.q[i]) / 1e-3;
       state_.q[i] = state_.q_d[i] = cmd.q[i];
     }
+    follow_kinematics_();
+  }
+  void follow_kinematics_() {
+    if (kinematics() == Kinematics::kFr3) state_.O_T_EE = fr3_flange(state_.q).pose;
   }
   void apply_(const Torques&) {}
+  // The processor time of the calling thread, so that a wait for the CPU on a busy machine does not count.
+  static double thread_cpu_seconds_() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+  }
 
   std::mutex mutex_;
   std::condition_variable cv_;
   RobotState state_;
   bool paused_ = false;
+  std::array<double, 7> drift_{};
+  bool by_hand_ = false;
+  int ticks_left_ = 0;
+  bool in_control_ = false;
+  bool in_callback_ = false;
   int control_returns_ = 0;
+  bool timing_ = false;
+  bool recovery_held_ = false;
+  bool recovery_waits_ = false;
+  std::vector<double> callback_cpu_s_;
+  int motion_start_reflexes_ = 0;
+  bool position_loop_limits_rate_ = false;
+  std::pair<int, int> control_call_scheduling_{SCHED_OTHER, 0};
 };
 
 inline Link& link() {
@@ -169,17 +460,23 @@ inline Link& link() {
 
 class Robot {
  public:
-  Robot(const std::string&, RealtimeConfig) {}
+  Robot(const std::string&, RealtimeConfig) {
+    sched_param param{};
+    param.sched_priority = sched_get_priority_max(SCHED_FIFO);
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+  }
   Model loadModel() { return Model{}; }
-  RobotState readOnce() { return fake::link().state(); }
-  void control(std::function<JointPositions(const RobotState&, Duration)> callback) {
-    fake::link().run<JointPositions>(callback);
+  RobotState readOnce() { return fake::link().read_once(); }
+  // The defaults are libfranka's.
+  void control(std::function<JointPositions(const RobotState&, Duration)> callback,
+               ControllerMode = ControllerMode::kJointImpedance, bool limit_rate = false, double = 100.0) {
+    fake::link().run_joint_positions(callback, limit_rate);
   }
   void control(std::function<Torques(const RobotState&, Duration)> callback, bool, double) {
     fake::link().run<Torques>(callback);
   }
   void setJointImpedance(const std::array<double, 7>&) {}
-  void automaticErrorRecovery() {}
+  void automaticErrorRecovery() { fake::link().recover(); }
   void setCollisionBehavior(const std::array<double, 7>&, const std::array<double, 7>&, const std::array<double, 7>&,
                             const std::array<double, 7>&, const std::array<double, 6>&, const std::array<double, 6>&,
                             const std::array<double, 6>&, const std::array<double, 6>&) {}

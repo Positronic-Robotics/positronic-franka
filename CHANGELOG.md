@@ -2,17 +2,209 @@
 
 ## [Unreleased]
 
-### Added
-- CI builds the extension against libfranka 0.15.3 and 0.21.3, on Ubuntu 22.04 and 24.04, and checks that it loads the libfranka it was built against. The source needs no change for 0.21.3. The README states which libfranka each robot system version needs: 0.15.3 before system version 5.9.0, and 0.21.3 from 5.9.0. It also lists the two extra packages that 0.21.3 needs, `libconsole-bridge-dev` and `libtinyxml2-dev`.
-- `solve_damped_pose_ik` and `nullspace_projector` in `pose_ik.hpp`. `solve_damped_pose_ik` is the solver of `inverse_kinematics`, and it takes the kinematics as an argument. `tests/test_pose_ik.cpp` checks both on the FR3 flange kinematics.
-
 ### Changed
 - **Behaviour.** In `SoftwareImpedance`, each joint of the reference `q_d` moves at most at `REFERENCE_SHARE_OF_FR3_SPEED_LIMIT` (0.8) of the FR3 position-dependent joint speed limit, in the direction of its target. libfranka computes that limit (`computeUpperLimitsJointVelocity` and `computeLowerLimitsJointVelocity` in `franka/rate_limiting.h`). The limit falls to zero near each joint position limit. libfranka applies it to its position and velocity generators, not to a torque command, so the arm could stop with `joint_velocity_violation` near a joint limit while `q_d` moved at the flat `max_reference_speed`. Far from the limits, `max_reference_speed` alone sets the speed, as before. All joints still arrive together, so a joint near its limit slows the whole move. Motion away from a limit is not slowed.
 - On joints 1, 4 and 6, the FR3 speed limit is zero from 1 to 8 mrad inside the position limits `FR3_JOINT_LOWER_LIMITS` and `FR3_JOINT_UPPER_LIMITS` (on joint 5, from 0.02 mrad). `q_d` stops there, so a goal in that band does not report `REACHED`, and it ends at its deadline.
 - The Eigen-only tests in CI take `franka/rate_limiting.h` from libfranka 0.15.3. `impedance_law.hpp` needs that header, not the libfranka library.
 
+## [0.12.18] - 2026-12-17
+
+### Changed
+- **Behaviour.** The control thread runs at realtime priority, `SCHED_FIFO` 80, where the process may take it: its
+  `RLIMIT_RTPRIO` is 80 or more, for example under `LimitRTPRIO=80` in a systemd unit. Other work of the host then
+  no longer holds a tick back, and the robot gets each command in time. Where the kernel refuses it, the loop runs at
+  normal priority as before, and the first loop of each `Robot` logs one line that says so.
+- The thread that builds a `Robot` keeps its own scheduling. libfranka 0.21 raises that thread to `SCHED_FIFO` 99
+  where the process may, and each thread that it starts later inherits that priority. A Python thread then no longer
+  runs at realtime priority.
+
+## [0.12.17] - 2026-12-17
+
+### Fixed
+- A position loop (`InternalImpedance`) starts only with the arm at rest. Franka starts a joint trajectory with the arm
+  at rest, and before, a move back after a torque-loop episode could start while the arm still moved. The robot then
+  stopped the arm with `joint_motion_generator_velocity_discontinuity` and held a fault until a recovery. The stop of
+  the torque loop now holds the arm until every joint is slower than 0.005 rad/s (it was 0.05 rad/s), for at most 3 s
+  (it was 1 s). A position move that would start a loop while a joint is faster aborts at once and says why.
+- The position loop runs with libfranka's rate limiter, as the torque loop does. After a command that the robot
+  missed, the next command is no longer a step of the commanded speed.
+
+## [0.12.16] - 2026-12-17
+
+### Added
+- `Desk.open_brakes` logs one info line when the brakes are open: the time of the unlock POST, and the time after it
+  until all brakes read `Unlocked`. When an open blocks the caller for long, the line shows which step holds the time.
+
+## [0.12.15] - 2026-12-16
+
+### Fixed
+- The calls that wait for an answer of the control box release the GIL while they wait: the `Robot` constructor,
+  `set_control_mode`, `set_collision_behavior`, `set_load`, `stop`, `recover_from_errors` and `get_robot_model`.
+  libfranka sets no deadline on that wait. Before, a control box that did not answer stopped every Python thread of
+  the process until the connection broke. A caller can now put its own deadline on such a call from another thread.
+  Call one `Robot` from one thread at a time.
+
+## [0.12.14] - 2026-12-15
+
+### Changed
+- **Behaviour.** Only the torque loop lets a pad past a side by the pad allowance of the side. The position loop
+  (`InternalImpedance`) is stiff, about 120 N per cm at the pad, so there each pad now stops at each side: its pad
+  allowance is at most 0. A pad margin, a negative allowance, stays in both loops. The joint target clip, the IK, the
+  plan check and the deepest pass of each loop use the guards of that loop.
+
+### Added
+- `WorkspaceBounds.touch_speed`, m/s (default 0.05, as before): the most speed at which a pad meets a side that it may
+  pass. The guards of the box use it. The hash of the bounds covers it, so the hash of every box changes.
+- **Behaviour.** A press cap in the torque loop. `WorkspaceBounds.press_cap`, N (default 10), is the most force with
+  which the spring of the law presses a pad past a side. The torque loop holds its reference back where a step would
+  press harder. The libfranka collision limits stay as a backstop. The hash of the bounds covers the press cap, so the
+  hash of every box changes.
+- `State.pressed_ticks` and `State.peak_press`: per side, the ticks at which the press cap held the reference back,
+  and the most force with which the torque loop pressed a pad past that side.
+
+## [0.12.13] - 2026-12-15
+
+### Fixed
+- In `SoftwareImpedance`, `max_spring_torque_rate` no longer slows the response of the spring to the arm's own motion.
+  The cap acted on the change of the whole spring term `Kp (q_d - q)`. With joint 1 at 280 Nm/rad and the default
+  130 Nm/s, it held the spring torque back whenever joint 1 moved faster than 0.46 rad/s. When the target then turned,
+  the sent spring torque kept pushing the old way for up to 0.2 s, and the arm swung past its targets in a growing
+  oscillation. Now the motion of the arm and a move of `q_d` within `max_reference_speed` change the spring torque in
+  full. The cap acts on the rest: a jump of `q_d`, such as a stop that sets `q_d = q`, and a change of the stiffness.
+  A stop still ramps the old spring torque out at the cap, and finishes only when that ramp has ended.
+
+## [0.12.12] - 2026-12-15
+
+### Fixed
+- `state()` reports `error = 1` when the running control loop has had no robot state for 100 ms after a tick. When the
+  robot ends a motion, for example at a reflex, libfranka calls no callback until the robot reports why, after the
+  arm has stopped. In recorded episodes that took 0.07 to 1.2 s. In that time `state()` served the last state of the
+  loop with `error = 0`, so `q`, `dq` and the pose read as live while the arm braked. The error message says that no
+  robot state came. The move stays in flight until libfranka ends the loop. A loop that waits for its first tick
+  reports no error.
+
+## [0.12.11] - 2026-12-14
+
+### Added
+- `State.robot_mode` and the `RobotMode` enum: the mode of the arm, as libfranka reads it. A reflex can leave the arm
+  in `Reflex` with no error flag, so `State.error` reads 0 while the arm refuses every move. `robot_mode` reads
+  `Reflex` until a recovery.
+
+## [0.12.10] - 2026-12-12
+
+### Changed
+- A control tick copies the robot state into storage that the `Robot` keeps. It no longer allocates a new state on
+  the heap at each tick. With no workspace bounds and no clip, a tick of either loop makes no heap allocation.
+  `state()` returns the same values as before.
+- With workspace bounds on, a control tick makes no heap allocation after the first tick of a loop. This holds in the
+  position loop, the torque loop, and a teleop stream under the box and the self-collision clip. The loop keeps its
+  guard work storage and its check values in buffers that it reuses. The guard counts keep one counter per side, made
+  when the bounds are set. The plan check reads the brake poses one at a time. The motion is the same as before.
+- `shared_kinematics.ref` names a commit of shared-kinematics whose `Guard` calls take a work storage that the caller
+  keeps and take no heap memory. That commit is on a branch. The ref must name a commit on the main branch of
+  shared-kinematics before a release of this driver.
+
+## [0.12.9] - 2026-12-11
+
+### Fixed
+- **Behaviour.** A brake of the position loop finds whether it leaves the joint range from the extrema of its jerk
+  segments. It reads the brake point by point, every 1 ms, only when those extrema leave the range. Each extremum
+  holds every point, so the brake and the plan check are the same as before. A plan start tick reads 4 brakes, and the
+  point-by-point read of each took about 25 us. On a recorded teleop stream with two sides and the self-collision
+  clip, the slowest tick takes about a third less of the processor.
+
+### Changed
+- `shared_kinematics.ref` names a commit of shared-kinematics whose `Guard::check_values` reads each check with no
+  lookup per check. The values are the same, and a plan start tick takes less of the processor.
+
+## [0.12.8] - 2026-12-10
+
+### Fixed
+- **Behaviour.** The plan check of the position loop takes less time at each tick. It reads the check values of the
+  core with no gradient (`Guard::check_values`). On a brake path it does not read a pose that is nearer to the last
+  read pose than the least margin of that pose allows: a check changes by at most the rate bounds of the core times
+  the joint change, so such a pose is clear. The check reads the same points and brakes at the same ticks as before.
+  On a recorded teleop stream with two sides and the self-collision clip, at -O2, the slowest tick took about 1.9 ms of
+  the processor and now takes about 0.3 ms. A tick over 1 ms stops the arm with a discontinuity error.
+
+### Added
+- `TICK_BUDGET` (0.5 ms). A control tick that takes longer counts as slow. `Robot.state()` writes a line to stderr at
+  most once a second when ticks were slow, with their count and the slowest.
+
+### Changed
+- `shared_kinematics.ref` names a commit of shared-kinematics with `Guard::check_values`. A local checkout of the core
+  needs that function too.
+
+## [0.12.7] - 2026-12-08
+
+### Fixed
+- **Behaviour.** `Robot(arm_model=...)` keeps the own clearance of each self pair of the model (`SelfPair.clearance` of shared-kinematics 0.1.3, for example the `self_clearance` of an attachment). Before, the guards held each such pair to the clearance of the model (`self_collision.clearance`, 0.09 m on the FR3). With a wrist camera whose pairs keep 5 mm, a pose where the camera was 8.5 cm from link 5 was already below that clearance. A move to such a pose from a few µrad away then ended `BOUNDED` at its start, and so did a move that took the camera nearer link 5. A pair with no own clearance, and a model of a shared-kinematics before 0.1.3, keep the clearance of the model as before.
+- **Behaviour.** `inverse_kinematics_with_limits` pushes a self pair with its own clearance apart 1 cm above that clearance, as it does for a gripper pair. Before, it pushed such a pair apart below 0.10 m. With a wrist camera whose pairs keep 5 mm, the camera is 8.5 cm from link 5 at the posture of the IK (`IK_POSTURE_JOINTS`). A command to the flange pose of that posture, from that posture, then moved a joint by 0.5 rad and missed the pose by 73 mm. Now the answer is the posture. A model with no such pair gives the same answers as before.
+
+### Changed
+- The build needs a shared kinematics core with `Guard::self_pair_limit`, and `shared_kinematics.ref` names such a commit. A local checkout in `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` needs that function too. The answers are the same as before.
+- `shared_kinematics.ref` names shared-kinematics v0.1.3, whose `SelfPair` has its own `clearance`. A local checkout of the core needs that field too.
+
+## [0.12.6] - 2026-12-02
+
+### Changed
+- **Behaviour.** A brake of the position loop keeps each joint inside the FR3 limits. A brake stops all joints together. When that takes a joint past its limit, each joint stops as soon as it can instead. This holds with no bounds too: such a brake used to end in the robot's joint limit reflex. A brake that stays inside the limits is the same as before. `TrajectoryGenerator` takes the joint range as an optional argument.
+- A self pair of the gripper and an arm link (`SelfPair.gripper`, from a model loaded with gripper self pairs) keeps the gripper clearance of the core (`GuardParams.gripper_clearance`, 0.01 m) in the position-loop plan check and in the torque-loop check of a move. `inverse_kinematics_with_limits` pushes such a pair apart 1 cm above that clearance, where it pushed every pair below 0.10 m. A model with no gripper pair gives the same answers as before.
+
+## [0.12.5] - 2026-12-02
+
+### Added
+- `WorkspaceBounds` and `Side` in `workspace_bounds.hpp`: the sides of a workspace box in the rig frame, each a plane where a point `x` is inside when `n . x + d >= 0`, with a kind (`SURFACE` or `VIRTUAL`) and an allowance for the finger pads and for the rigid parts, and the pose of the arm base in the rig frame. A bad box raises `ValueError`. `hash` is 16 hex digits of a 64-bit FNV-1a over every name, kind and number, in the order of the side names.
+- `Robot(workspace_bounds=...)` and `Robot.set_workspace_bounds(bounds | None)`. A change is taken only at rest: with a move in flight or a moving arm, also an arm that a hand moves with no control loop, it raises `RuntimeError`. Bounds need `Robot(arm_model=...)`, a `shared_kinematics.ArmModel` of the FR3 with its gripper whose bounded parts the sides check. Without such a model, bounds raise `ValueError`.
+- With bounds, `set_target_joints` stops each joint move where a bounded part reaches its floor at a side: the plane less the allowance of the part, or the distance at the start of the move when that is less. `inverse_kinematics_with_limits` pushes the bounded parts away from a side within 1 cm of their floor and stops its answer at the floors. The torque loop slows the reference so that a bounded part moves toward a side at most 2.0/s times its distance to the floor, and takes the committed target when the reference is within 1e-4 rad of it. The position loop checks each plan at points 10 ms apart, 16 of them when the plan starts and one more at each tick, and brakes when the plan takes a part past its floor; such a move ends `BOUNDED`. It also checks the path of a brake from each of those points, at poses 10 ms apart and where it comes to rest, 4 brakes when the plan starts and one more at each tick. It brakes when such a path passes a floor, unless a brake now passes a floor too. A brake now that the planner refuses counts as no pass, so the loop brakes and stops with an error. Near a side the position loop plays its plan at a velocity scale of 1, 1/2, 1/4 and so on down to 1/64. When a bounded part moves toward a side faster than 2.0/s times its distance to the floor, the loop steps the scale down and plans again, and the plan slows to the new scale within the acceleration and jerk limits, so the rate can stay above that limit for that time. The loop steps the scale back up when four times the scale keeps to that rate. At 1/64 it slows no further, and the plan check still brakes before a floor. A bounds change sets the scale to 1. Each step plans again to the same target. A brake that the planner refuses stops the control loop with an error.
+- `State.bounds_enabled`, `State.bounds_hash`, `State.bindings`, `State.slowed_ticks`, `State.deepest` and `State.committed_target`. `bindings` counts per side the targets that the guard shortened or braked, `slowed_ticks` counts per side the control-loop ticks that the side slowed, and `deepest` keeps per side the deepest pass of a bounded point past its floor. Both count from the last `set_workspace_bounds`, or from the start of the Robot. `committed_target` is the target of the last joint move after the guard, or the point where a brake before a side stops it.
+- `Robot(clip_joint_targets_self_collision=True)` stops each joint move of `set_target_joints` before two checked arm links come closer than `IK_SELF_COLLISION_CLEARANCE`, or closer than at the reference when that is less, as `inverse_kinematics_with_limits` does. The move starts at the reference that the control loop moves from. When the torque-loop reference moves on while `set_target_joints` checks the move, the torque loop checks the self pairs of the move again from where its reference is, and ends it before the floor; such a move ends `BOUNDED`. `False`, the default, passes each joint target as it is.
+- With bounds or the self-collision clip, the position loop plans a move from rest on the straight joint line that the guard checked (Ruckig phase synchronization). Otherwise it keeps time synchronization. A plan from a moving arm can leave that line, so the position loop checks each plan against the sides and the self pairs that clip its targets, and brakes before a floor.
+- `GoalStatus.BOUNDED`: the arm settled at a committed target that the guard shortened. Such a move ends `BOUNDED` where it would end `REACHED`.
+- `franka::fake::Link::use_kinematics(Kinematics::kFr3)` gives the fake libfranka the FR3 flange pose and its zero Jacobian. `reset()` restores the constant Jacobian.
+
+### Changed
+- The build fetches the [shared kinematics core](https://github.com/Positronic-Robotics/shared-kinematics) at the commit in `shared_kinematics.ref`. `FETCHCONTENT_SOURCE_DIR_SHARED_KINEMATICS` builds against a local checkout.
+- `inverse_kinematics_with_limits` and `stop_before_self_collision` run on the core. The self pairs test parallel axes as `self_collision.hpp` does. With no bounds, their answers are those of the previous release within 2e-7 rad: the core takes the link frames from the URDF joint origins, so a clearance can differ by about 1e-16 m.
+- With bounds or the self-collision clip, `set_target_joints` keeps each joint target inside the FR3 limits, or at the reference when the reference is past a limit. Such a move ends `BOUNDED`. With neither, a joint target goes to the robot as before.
+- With bounds, a slide along a side keeps each joint inside the FR3 limits, and the slide of `inverse_kinematics_with_limits` keeps joint 4 at or below its IK bound of -0.7 rad. `Robot(arm_model=...)` takes the joint limits, and the parallel test and the gripper mark of each self pair, from the model.
+
+### Unchanged
+- With no `workspace_bounds` and no `clip_joint_targets_self_collision`, the defaults, every move goes to its target as before, and `tests/test_robot_control_link.cpp` checks it.
+
+## [0.12.4] - 2026-12-01
+
+### Changed
+- **Behaviour.** `inverse_kinematics_with_limits` keeps joint 4 at or below -0.7 rad (`IK_JOINT_UPPER_LIMITS` in `pose_ik.hpp`). The FR3 allows -0.1518 rad. After a far reach, the elbow was straight, at its limit. A later command to a lower pose then pushed joint 4 into the limit again, and the arm stopped 0.2 to 0.4 m from the command. The arm could reach that pose only with the elbow bent by about 2.4 rad, and the IK did not find that answer. Now the IK finds it: along a 30-call path from a straight elbow to a bent-elbow target, 48 of 60 random cases reach the target, and 9 of 60 before. The bound costs 0.5 cm of reach at full stretch (0.858 m to 0.853 m from the joint 2 origin to the flange origin).
+- A measured joint 4 above -0.7 rad moves back towards the bound by up to the step bound per command.
+- `ik_verifier` samples its targets inside the IK joint box, with `clamp_to_ik_limits` in `pose_ik.hpp`, so a target keeps joint 4 at or below -0.7 rad. It sampled up to the FR3 limit, and the Limits IK cannot reach such a target. From a straight elbow, the Limits IK check still misses targets by more than 0.5 mm, because the IK damps the move near a singularity. Over 150 targets from three straight-elbow starts, it misses 87, by up to 1.4 mm. With the old sampling, it missed 143.
+
+## [0.12.3] - 2026-11-20
+
+### Added
+- `self_collision.hpp`: the FR3 self-collision capsules of franka_description, the arm link pairs that its SRDF checks, and the clearance of each pair with its gradient in the joints. The gripper on the flange has no capsule. `fr3_clearance_rate_bounds` gives, for each joint, the most that the clearance of a checked pair changes per radian of that joint, at any joints. `tests/test_pose_ik.cpp` checks the gradient against central differences and against these bounds, and the link frames against the flange kinematics.
+
+### Changed
+- **Behaviour.** `inverse_kinematics_with_limits` keeps the arm links apart. When two checked links are closer than `IK_SELF_COLLISION_PUSH_CLEARANCE` (0.10 m), the solver pushes them apart: 1 cm inside that clearance costs as much as 20 cm of flange error. Then the answer stops where the straight joint move from q0 first takes a checked pair below its floor. The floor of a pair is `IK_SELF_COLLISION_CLEARANCE` (0.09 m), or its own clearance at q0 when that is less. So a pair that starts closer can move out, and every other pair keeps 0.09 m. The check samples the move at points close enough that, by the rate bounds, a pair's clearance cannot fall more than `IK_SELF_COLLISION_PATH_TOLERANCE` (1 mm) below its floor between two of them. A 0.5 rad step of every joint takes about 1100 points, about 3 ms.
+- In a recorded FR3 episode, the self-collision reflex stopped the arm 183 times, each time with link 2 and link 5 at 0.050 to 0.064 m. A replay of all the commands of that episode through the old IK took those links to -0.050 m. Through the new IK, every answer keeps every checked pair at 0.090 m or more. For a flange target 20 cm in front of the base, the old IK put the links 1 cm apart, and the new IK stops about 2 cm short of the target. On the way, the joints can move far from the start: joint 1 turned 1.5 rad in the replay.
+- `ik_verifier` samples targets near the measured joints. Near a self-collision posture, its Limits IK check can now stop short of a target.
+- Near the push clearance, a full Gauss-Newton step can overshoot the push, and the steps can then cycle between two postures. The answer was the last point of the cycle, so a repeated command got answers that alternated between two postures about 0.1 rad apart. Now, when the full steps do not settle within 60 iterations, `solve_pose_ik` solves again from the start and halves each step until the cost falls. A solve whose full steps settle gives the same answer as before.
+
+## [0.12.2] - 2026-11-12
+
+### Added
+- `max_tool_point_speed` and `tool_point` on `SoftwareImpedance`, keyword arguments. `max_tool_point_speed`, in m/s, is the most speed at which the reference q_d moves `tool_point`, a point in flange axes, from the flange origin, in metres. Each tick, a step of q_d that would move the point faster is shortened along the same joint-space line, so the joints still arrive together. The speed of the point comes from its Jacobian at q_d. `max_tool_point_speed` defaults to `None`, which caps nothing, and must be finite and strictly positive. `tool_point` defaults to the flange and must be finite. A change of either reaches the running torque loop like a gain change.
+- `limit_tool_point_speed` in `impedance_law.hpp`, the step limit above. `tests/test_impedance_law.cpp` checks it, and `tests/test_robot_control_link.cpp` checks it in the torque loop on the fake libfranka, whose Jacobian now moves the tool 0.5 m per radian of joint 1.
+
+## [0.12.1] - 2026-11-06
+
+### Added
+- CI builds the extension against libfranka 0.15.3 and 0.21.3, on Ubuntu 22.04 and 24.04, and checks that it loads the libfranka it was built against. The source needs no change for 0.21.3. The README states which libfranka each robot system version needs: 0.15.3 before system version 5.9.0, and 0.21.3 from 5.9.0. It also lists the two extra packages that 0.21.3 needs, `libconsole-bridge-dev` and `libtinyxml2-dev`.
+- `solve_damped_pose_ik` and `nullspace_projector` in `pose_ik.hpp`. `solve_damped_pose_ik` is the solver of `inverse_kinematics`, and it takes the kinematics as an argument. `tests/test_pose_ik.cpp` checks both on the FR3 flange kinematics.
+
 ### Fixed
 - `inverse_kinematics` stopped 0.5 to 0.8 mm from most reachable targets near the start joints. Its pull of the joints towards zero went through `I - J⁺J` with the damped pseudo-inverse `J⁺`. With damping, that matrix moves the flange, so the pull held the error above the stop tolerance `tol`. Now the pull goes through the null-space projector of the flange Jacobian, and the solver stops within `tol`. `ik_verifier` failed its Damped IK check on about half of its targets, and now passes it. `inverse_kinematics_with_limits` does not change.
+- Under `InternalImpedance`, `set_target_joints` with the target of the move in flight could end that move. The driver made a new plan from where the arm was, and Ruckig often refused a plan from the end of a plan to its own target (error -111). The goal then reported `ABORTED` with `joint target rejected by the trajectory planner`, and the arm braked short of the target. Now a target equal to the target of the playing plan keeps that plan, also after the plan ends, and the new goal gets its own deadline. A repeated target mid-move also re-timed the joints before, so the path of the arm changed. A different target, and a target after a brake, make a new plan as before.
 
 ## [0.12.0] - 2026-10-24
 

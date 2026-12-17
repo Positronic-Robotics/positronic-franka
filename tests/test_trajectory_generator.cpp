@@ -6,12 +6,15 @@
 //   g++ -std=c++20 -I src -I <libfranka>/include -I external/ruckig/include $(pkg-config --cflags eigen3) tests/test_trajectory_generator.cpp *.o
 //   ./a.out
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <functional>
 #include <random>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +23,7 @@
 
 namespace {
 
+using positronic_franka::JointRange;
 using positronic_franka::PANDA_BASE_ACCELERATION_LIMITS;
 using positronic_franka::PANDA_BASE_JERK_LIMITS;
 using positronic_franka::PANDA_BASE_VELOCITY_LIMITS;
@@ -143,6 +147,214 @@ void a_brake_after_a_move_ends_holds_the_arm_where_it_is() {
   }
 }
 
+void a_repeated_target_mid_move_keeps_the_plan_that_plays() {
+  std::mt19937 rng(13);
+  for (int k = 0; k < 20; ++k) {
+    TrajectoryGenerator traj(DYNAMICS_FACTOR);
+    traj.start_at_rest(PARK);
+    const Vector7d target = random_target(rng);
+    check(traj.set_target(target), "plan refused");
+    traj.step(0.0);
+    for (int tick = 1; traj.active(); ++tick) {
+      traj.step(0.001);
+      if (tick % 50 != 0) continue;
+      TrajectoryGenerator repeated = traj;
+      check(repeated.set_target(target), "the repeated target was refused mid-move");
+      TrajectoryGenerator kept = traj;
+      while (kept.active() || repeated.active()) {
+        check(max_offset(repeated.step(0.001), kept.step(0.001)) == 0.0, "the repeated target changed the plan");
+      }
+    }
+  }
+}
+
+void a_repeated_target_after_the_plan_ends_holds_the_arm() {
+  std::mt19937 rng(17);
+  for (int k = 0; k < 40; ++k) {
+    TrajectoryGenerator traj(DYNAMICS_FACTOR);
+    traj.start_at_rest(PARK);
+    const Vector7d target = random_target(rng);
+    check(traj.set_target(target), "plan refused");
+    const auto end = play_out(traj);
+    check(traj.set_target(target), "the repeated target was refused after the plan ended");
+    check(max_offset(play_out(traj), end) == 0.0, "the repeated target moved the arm");
+  }
+}
+
+void a_new_target_mid_move_plans_a_move_to_it() {
+  std::mt19937 rng(19);
+  std::uniform_int_distribution<> retarget_tick(1, 1500);
+  for (int k = 0; k < 50; ++k) {
+    TrajectoryGenerator traj(DYNAMICS_FACTOR);
+    traj.start_at_rest(PARK);
+    check(traj.set_target(random_target(rng)), "plan refused");
+    traj.step(0.0);
+    for (int i = retarget_tick(rng); i > 0 && traj.active(); --i) traj.step(0.001);
+    const Vector7d next = random_target(rng);
+    check(traj.set_target(next), "the new target was refused mid-move");
+    const auto end = play_out(traj);
+    for (size_t i = 0; i < 7; ++i) check(std::abs(end[i] - next[i]) < 1e-9, "the move ended off the new target");
+  }
+}
+
+// A brake leaves the target of the move it stopped in place, and the arm short of it.
+void a_repeated_target_after_a_brake_plans_a_move_to_it() {
+  TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  traj.start_at_rest(PARK);
+  const Vector7d target = park_plus(0.4);
+  check(traj.set_target(target), "plan refused");
+  traj.step(0.0);
+  for (int tick = 0; tick < 300; ++tick) traj.step(0.001);
+  check(traj.active(), "the brake must come mid-move");
+  traj.brake_to_rest();
+  play_out(traj);
+  check(traj.set_target(target), "the target after the brake was refused");
+  const auto end = play_out(traj);
+  for (size_t i = 0; i < 7; ++i) check(std::abs(end[i] - target[i]) < 1e-9, "the arm stayed where the brake left it");
+}
+
+// The FR3 joint range, rad.
+const JointRange FR3_RANGE = {{-2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159},
+                              {2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159}};
+
+// A move that takes joint 6 down to its lower limit, and 0.545 s into it a retarget that turns joint 6 back, with time
+// synchronization.
+TrajectoryGenerator retarget_near_the_joint_6_limit(std::optional<JointRange> range) {
+  Vector7d first, second;
+  first << 0.71439290486236651, -0.72659131991400328, 0.19262623579636418, -2.6027110975402961, -0.38373697842587606,
+      0.54449999999999998, 0.017178662508795517;
+  second << 1.1664411145268085, -0.25813255587386796, -0.83235172588105466, -0.15179999999999999, -2.7251308863510566,
+      0.82696673479345151, -0.24886092958487505;
+  TrajectoryGenerator traj(1.0, range);
+  traj.start_at_rest({0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0});
+  traj.step(0.0);
+  check(traj.set_target(first), "the first plan is refused");
+  for (int i = 0; i < 545; ++i) traj.step(0.001);
+  check(traj.set_target(second), "the retarget is refused");
+  return traj;
+}
+
+// How far the poses go past FR3_RANGE, rad; 0 inside it.
+double past_the_range(const std::vector<std::array<double, 7>>& poses) {
+  double past = 0.0;
+  for (const auto& q : poses)
+    for (size_t i = 0; i < 7; ++i)
+      past = std::max({past, q[i] - FR3_RANGE.upper[i], FR3_RANGE.lower[i] - q[i]});
+  return past;
+}
+
+// With all joints stopping together, a brake 0.07 s into the retarget takes joint 6 0.023 rad past its limit. With a
+// joint range, each joint stops on its own there and stays inside the range.
+void a_brake_keeps_each_joint_inside_the_joint_range() {
+  const auto together = retarget_near_the_joint_6_limit(std::nullopt).brake_poses_at(0.07, 0.001);
+  check(together && past_the_range(*together) > 0.02, "the brake of all joints together stays inside the range");
+  TrajectoryGenerator traj = retarget_near_the_joint_6_limit(FR3_RANGE);
+  const auto poses = traj.brake_poses_at(0.07, 0.001);
+  check(poses && past_the_range(*poses) < 1e-9,
+        "the brake goes " + std::to_string(poses ? past_the_range(*poses) : -1.0) + " rad past the range");
+  for (int i = 0; i < 70; ++i) traj.step(0.001);
+  check(traj.brake_to_rest(), "the brake is refused");
+  std::vector<std::array<double, 7>> played;
+  while (traj.active()) played.push_back(traj.step(0.001));
+  check(past_the_range(played) < 1e-9, "the played brake goes " + std::to_string(past_the_range(played)) +
+                                           " rad past the range");
+  check(max_offset(played.back(), poses->back()) < 1e-9, "the played brake does not rest where the check read it");
+}
+
+// A brake whose joints stop together inside the range is the same brake with a range or without one.
+void a_brake_inside_the_range_is_the_brake_of_all_joints_together() {
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<> brake_tick(1, 1500);
+  for (int k = 0; k < 200; ++k) {
+    const Vector7d target = random_target(rng);
+    const int ticks = brake_tick(rng);
+    std::array<std::vector<std::array<double, 7>>, 2> played;
+    for (int with_range = 0; with_range < 2; ++with_range) {
+      TrajectoryGenerator traj(DYNAMICS_FACTOR, with_range ? std::optional<JointRange>(FR3_RANGE) : std::nullopt);
+      traj.start_at_rest(PARK);
+      check(traj.set_target(target), "plan refused");
+      traj.step(0.0);
+      for (int i = ticks; i > 0 && traj.active(); --i) traj.step(0.001);
+      check(traj.brake_to_rest(), "the brake is refused");
+      while (traj.active()) played[with_range].push_back(traj.step(0.001));
+    }
+    check(past_the_range(played[0]) == 0.0, "a brake from a move near the park pose leaves the range");
+    check(played[0] == played[1], "a joint range changes a brake that stays inside it");
+  }
+}
+
+// A random brake from a state near the FR3 joint range, at times past the velocity or the acceleration limit, or with
+// a velocity near 0, so that a joint can turn back within a segment.
+ruckig::Trajectory<7> random_brake(std::mt19937& rng, ruckig::Synchronization sync, std::array<double, 7>& start) {
+  std::uniform_real_distribution<> unit(0.0, 1.0);
+  ruckig::InputParameter<7> input;
+  input.control_interface = ruckig::ControlInterface::Velocity;
+  input.synchronization = sync;
+  const bool slow = unit(rng) < 0.5;
+  for (size_t i = 0; i < 7; ++i) {
+    const double span = FR3_RANGE.upper[i] - FR3_RANGE.lower[i];
+    const double speed = slow ? std::pow(unit(rng), 4) : unit(rng);
+    input.current_position[i] = FR3_RANGE.lower[i] - 0.05 * span + 1.1 * span * unit(rng);
+    input.current_velocity[i] = (unit(rng) < 0.5 ? -1.2 : 1.2) * speed * PANDA_BASE_VELOCITY_LIMITS[i];
+    input.current_acceleration[i] = (5.0 * unit(rng) - 2.5) * PANDA_BASE_ACCELERATION_LIMITS[i];
+    input.max_velocity[i] = PANDA_BASE_VELOCITY_LIMITS[i];
+    input.max_acceleration[i] = PANDA_BASE_ACCELERATION_LIMITS[i];
+    input.max_jerk[i] = PANDA_BASE_JERK_LIMITS[i];
+  }
+  start = input.current_position;
+  ruckig::Ruckig<7> otg{TrajectoryGenerator::NOMINAL_DT};
+  ruckig::Trajectory<7> brake;
+  if (otg.calculate(input, brake) < 0) brake = ruckig::Trajectory<7>();
+  return brake;
+}
+
+// brake_stays_inside holds a brake only when brake_leaves_range_by_points finds no point of it outside the range.
+void a_brake_inside_by_its_segments_has_no_point_outside_the_range() {
+  std::mt19937 rng(23);
+  const ruckig::Synchronization syncs[] = {ruckig::Synchronization::Time, ruckig::Synchronization::Phase,
+                                           ruckig::Synchronization::None};
+  const JointRange wide = {{-1e3, -1e3, -1e3, -1e3, -1e3, -1e3, -1e3}, {1e3, 1e3, 1e3, 1e3, 1e3, 1e3, 1e3}};
+  int planned = 0, inside = 0;
+  for (int k = 0; k < 1000; ++k) {
+    std::array<double, 7> start;
+    const ruckig::Trajectory<7> brake = random_brake(rng, syncs[k % 3], start);
+    if (!(brake.get_duration() > 0.0)) continue;
+    ++planned;
+    // The least and the most position of each joint at the points that brake_leaves_range_by_points reads.
+    std::array<double, 7> lowest, highest, pos, vel, acc;
+    lowest.fill(std::numeric_limits<double>::infinity());
+    highest.fill(-std::numeric_limits<double>::infinity());
+    for (double t = TrajectoryGenerator::NOMINAL_DT;; t += TrajectoryGenerator::NOMINAL_DT) {
+      brake.at_time(std::min(t, brake.get_duration()), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i) {
+        lowest[i] = std::min(lowest[i], pos[i]);
+        highest[i] = std::max(highest[i], pos[i]);
+      }
+      if (t >= brake.get_duration()) break;
+    }
+    for (size_t i = 0; i < 7; ++i) {
+      JointRange below = wide, above = wide;
+      below.upper[i] = highest[i] - 2 * TrajectoryGenerator::BRAKE_RANGE_TOLERANCE;
+      above.lower[i] = lowest[i] + 2 * TrajectoryGenerator::BRAKE_RANGE_TOLERANCE;
+      check(TrajectoryGenerator::brake_leaves_range_by_points(brake, below) &&
+                TrajectoryGenerator::brake_leaves_range_by_points(brake, above),
+            "the points of a brake stay inside a range just inside them");
+      check(!TrajectoryGenerator::brake_stays_inside(brake, below) &&
+                !TrajectoryGenerator::brake_stays_inside(brake, above),
+            "a brake stays inside a range by its segments, and a point of joint " + std::to_string(i) +
+                " leaves it, at brake " + std::to_string(k));
+    }
+    JointRange holding;
+    for (size_t i = 0; i < 7; ++i) {
+      holding.lower[i] = std::min(lowest[i], start[i]) - 1e-3;
+      holding.upper[i] = std::max(highest[i], start[i]) + 1e-3;
+    }
+    inside += TrajectoryGenerator::brake_stays_inside(brake, holding) ? 1 : 0;
+  }
+  check(planned > 800 && inside == planned, std::to_string(inside) + " of " + std::to_string(planned) +
+                                                 " brakes stay inside a range 1 mrad past their start and points");
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +367,15 @@ int main() {
       {"a_brake_mid_move_brings_the_arm_to_rest_in_a_brake_time",
        a_brake_mid_move_brings_the_arm_to_rest_in_a_brake_time},
       {"a_brake_after_a_move_ends_holds_the_arm_where_it_is", a_brake_after_a_move_ends_holds_the_arm_where_it_is},
+      {"a_repeated_target_mid_move_keeps_the_plan_that_plays", a_repeated_target_mid_move_keeps_the_plan_that_plays},
+      {"a_repeated_target_after_the_plan_ends_holds_the_arm", a_repeated_target_after_the_plan_ends_holds_the_arm},
+      {"a_new_target_mid_move_plans_a_move_to_it", a_new_target_mid_move_plans_a_move_to_it},
+      {"a_repeated_target_after_a_brake_plans_a_move_to_it", a_repeated_target_after_a_brake_plans_a_move_to_it},
+      {"a_brake_keeps_each_joint_inside_the_joint_range", a_brake_keeps_each_joint_inside_the_joint_range},
+      {"a_brake_inside_the_range_is_the_brake_of_all_joints_together",
+       a_brake_inside_the_range_is_the_brake_of_all_joints_together},
+      {"a_brake_inside_by_its_segments_has_no_point_outside_the_range",
+       a_brake_inside_by_its_segments_has_no_point_outside_the_range},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
