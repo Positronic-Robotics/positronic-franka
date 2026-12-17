@@ -12,9 +12,7 @@
 
 namespace positronic_franka {
 
-// The SCHED_FIFO priority of the control thread. libfranka asks for 99, the top; 80 keeps the kernel's own realtime
-// threads above the loop. A process takes it where its RLIMIT_RTPRIO is 80 or more, for example under LimitRTPRIO=80
-// in a systemd unit.
+// Below libfranka's 99, so the kernel's threads at 99 stay above the loop. README § Realtime priority.
 constexpr int CONTROL_THREAD_PRIORITY = 80;
 
 struct ThreadScheduling {
