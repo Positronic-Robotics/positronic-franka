@@ -38,6 +38,19 @@ class FakeResponse:
         return self._payload
 
 
+class FakeClock:
+    """The clock of the Desk module. Only a sleep moves it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class FakeDesk:
     """A control box whose TD2 runs for a few status reads and restarts the countdown when it ends."""
 
@@ -52,16 +65,24 @@ class FakeDesk:
         recovery_joints: tuple[int, ...] = (),
         test_demands_recovery_of: tuple[int, ...] = (),
         unlock_fails_with: int | None = None,
+        unlock_post_sec: float | None = None,
+        unlock_settle_sec: float = 0.0,
         operating_mode: str = 'Execution',
     ):
         """``recovery_joints`` and ``test_demands_recovery_of`` are joint indices as Desk sends them, from 0.
 
         ``unlock_fails_with`` is a status the brake unlock answers, after which the box answers nothing.
+        ``unlock_post_sec`` is how long the brake unlock POST takes on ``clock``; with ``None`` the box opens no brakes.
+        The brakes read ``Unlocked`` ``unlock_settle_sec`` after that POST returns.
         """
         self.time_to_td2 = time_to_td2
         self.recovery_joints = recovery_joints
         self.test_demands_recovery_of = test_demands_recovery_of
         self.unlock_fails_with = unlock_fails_with
+        self.unlock_post_sec = unlock_post_sec
+        self.unlock_settle_sec = unlock_settle_sec
+        self.clock = FakeClock()
+        self.unlocked_at: float | None = None
         self.operating_mode = operating_mode
         self.offline = False
         self.requests: list[str] = []
@@ -127,7 +148,11 @@ class FakeDesk:
                 return FakeResponse(status_code=self.unlock_fails_with)
             if self.recovery_joints:
                 return FakeResponse(status_code=424, text='{"error": "ActionUnavailable"}')
-            raise AssertionError('the fake does not open brakes')
+            if self.unlock_post_sec is None:
+                raise AssertionError('the fake does not open brakes')
+            self.clock.sleep(self.unlock_post_sec)
+            self.unlocked_at = self.clock.now + self.unlock_settle_sec
+            return FakeResponse()
         if method == 'POST' and path.startswith('admin/api/safety/recoverable-safety-errors/acknowledge'):
             self.recoverable_errors = dict.fromkeys(self.recoverable_errors, False)
             return FakeResponse()
@@ -137,6 +162,8 @@ class FakeDesk:
         raise AssertionError(f'unexpected Desk request {method} {path}')
 
     def _status(self) -> dict:
+        if self.unlocked_at is not None and self.clock.now >= self.unlocked_at:
+            self.brakes = 'Unlocked'
         status = {
             'safetyControllerStatus': 'Work',
             'timeToTd2': self.time_to_td2,
@@ -312,6 +339,17 @@ def test_a_refused_request_logs_the_body_desk_answered(caplog):
         _desk_on(box).open_brakes()
 
     assert 'POST /desk/api/joints/unlock with 424: {"error": "ActionUnavailable"}' in caplog.text
+
+
+def test_open_brakes_logs_how_long_the_post_and_the_brake_state_took(monkeypatch, caplog):
+    box = FakeDesk(time_to_td2=TD2_PERIOD_SEC, unlock_post_sec=36.0, unlock_settle_sec=2.0)
+    monkeypatch.setattr(desk, 'time', box.clock)
+    monkeypatch.setattr(desk, '_POLL_INTERVAL_SEC', 0.5)
+
+    with caplog.at_level(logging.INFO):
+        _desk_on(box).open_brakes()
+
+    assert 'Desk unlocked the brakes: POST 36.0 s, brake state 2.0 s' in caplog.text
 
 
 def test_joint_recovery_required_keeps_its_joints_across_a_process_boundary():
