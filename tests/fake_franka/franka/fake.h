@@ -3,14 +3,17 @@
 // A stand-in for the part of libfranka that src/robot.hpp uses. The control call ticks at 1 ms on a
 // joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
+// A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +27,7 @@ namespace franka {
 enum class RealtimeConfig { kEnforce, kIgnore };
 enum class Frame { kJoint1, kFlange, kEndEffector, kStiffness };
 enum class RobotMode { kOther, kIdle, kMove, kGuiding, kReflex, kUserStopped, kAutomaticErrorRecovery };
+enum class ControllerMode { kJointImpedance, kCartesianImpedance };
 
 class Duration {
  public:
@@ -144,6 +148,15 @@ class Model {
 
 namespace fake {
 
+// Franka starts a joint trajectory with q = q_c and dq_c = 0 (Control Interface Specification, initial trajectory
+// requirements). A joint that moves at v while the first command holds still steps its speed by v in one 1 ms tick:
+// an acceleration of v / 1 ms, past the 10 rad/s^2 of FR3 when v > 0.01 rad/s.
+constexpr double MOTION_START_SPEED_LIMIT = 0.01;  // rad/s
+// The text of libfranka's exception when the robot stops a joint position motion at its start, as a rig logs it.
+constexpr const char* MOTION_START_REFLEX =
+    "libfranka: Move command aborted: motion aborted by reflex! "
+    "[\"joint_motion_generator_velocity_discontinuity\", \"joint_motion_generator_acceleration_discontinuity\"]";
+
 // The one link every fake Robot uses. A test pauses it to stand for a control call stuck in libfranka.
 class Link {
  public:
@@ -159,6 +172,8 @@ class Link {
     timing_ = false;
     callback_cpu_s_.clear();
     recovery_held_ = false;
+    motion_start_reflexes_ = 0;
+    position_loop_limits_rate_ = false;
     cv_.notify_all();
   }
   // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
@@ -275,6 +290,35 @@ class Link {
     std::lock_guard<std::mutex> lk(mutex_);
     return control_returns_;
   }
+  // How many joint position calls ended at their start because the joints moved.
+  int motion_start_reflexes() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return motion_start_reflexes_;
+  }
+  // The limit_rate flag of the last joint position call. libfranka's rate limiter is its own code, so the fake keeps
+  // only the flag.
+  bool position_loop_limits_rate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return position_loop_limits_rate_;
+  }
+
+  // A joint position call. It ends with MOTION_START_REFLEX, and the arm in Reflex, when a joint moves faster than
+  // MOTION_START_SPEED_LIMIT at its start.
+  void run_joint_positions(const std::function<JointPositions(const RobotState&, Duration)>& callback,
+                           bool limit_rate) {
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      position_loop_limits_rate_ = limit_rate;
+      for (const double speed : state_.dq) {
+        if (std::abs(speed) > MOTION_START_SPEED_LIMIT) {
+          ++motion_start_reflexes_;
+          state_.robot_mode = RobotMode::kReflex;
+          throw std::runtime_error(MOTION_START_REFLEX);
+        }
+      }
+    }
+    run<JointPositions>(callback);
+  }
 
   template <typename Command>
   void run(const std::function<Command(const RobotState&, Duration)>& callback) {
@@ -369,6 +413,8 @@ class Link {
   bool recovery_held_ = false;
   bool recovery_waits_ = false;
   std::vector<double> callback_cpu_s_;
+  int motion_start_reflexes_ = 0;
+  bool position_loop_limits_rate_ = false;
 };
 
 inline Link& link() {
@@ -383,8 +429,10 @@ class Robot {
   Robot(const std::string&, RealtimeConfig) {}
   Model loadModel() { return Model{}; }
   RobotState readOnce() { return fake::link().read_once(); }
-  void control(std::function<JointPositions(const RobotState&, Duration)> callback) {
-    fake::link().run<JointPositions>(callback);
+  // The defaults are libfranka's.
+  void control(std::function<JointPositions(const RobotState&, Duration)> callback,
+               ControllerMode = ControllerMode::kJointImpedance, bool limit_rate = false, double = 100.0) {
+    fake::link().run_joint_positions(callback, limit_rate);
   }
   void control(std::function<Torques(const RobotState&, Duration)> callback, bool, double) {
     fake::link().run<Torques>(callback);

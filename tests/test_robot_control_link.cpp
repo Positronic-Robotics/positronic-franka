@@ -267,6 +267,73 @@ void a_repeated_target_after_arrival_is_reached_again() {
   robot.stop();
 }
 
+// The robot stops a joint position motion that starts while the arm moves. A torque loop can end with the arm still
+// moving. Its stop holds the arm until it is at rest, and the position loop then takes the target.
+void after_the_torque_loop_the_position_loop_starts_only_with_the_arm_at_rest() {
+  link().reset();
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, SoftwareImpedance{}, TIMEOUT_S);
+  const Vector7d start = current_q(robot);
+  robot.set_target_joints(start);
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the torque loop holds the arm");
+  link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  std::thread comes_to_rest([] {
+    std::this_thread::sleep_for(milliseconds(300));
+    link().guide({});
+  });
+  robot.set_control_mode(InternalImpedance{});
+  robot.set_target_joints(offset_on_joint_1(start, 0.05));
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  comes_to_rest.join();
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
+  check(goal.status == GoalStatus::REACHED, "the position move ends short: " + goal.reason);
+  robot.stop();
+}
+
+// An arm at rest still reads a small speed. Below the rest tolerance, the stop of the torque loop ends at once and the
+// position loop starts.
+void an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once() {
+  link().reset();
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, SoftwareImpedance{}, TIMEOUT_S);
+  const Vector7d start = current_q(robot);
+  robot.set_target_joints(start);
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the torque loop holds the arm");
+  link().guide({0.0, 0.002, 0.0, 0.0, 0.0, 0.0, 0.0});
+  const auto asked = Clock::now();
+  robot.set_control_mode(InternalImpedance{});
+  check(Clock::now() - asked < milliseconds(500), "the stop waits for an arm that is at rest");
+  robot.set_target_joints(offset_on_joint_1(start, 0.05));
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  const auto goal = robot.goal();
+  check(goal.status == GoalStatus::REACHED, "the position move ends short: " + goal.reason);
+  robot.stop();
+}
+
+// A position move while the arm still moves, here by hand, starts no position loop: the move aborts and says why, and
+// the robot takes no reflex.
+void a_position_move_while_the_arm_moves_aborts_with_no_reflex() {
+  Robot robot = make_robot();
+  link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.05));
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
+  check(goal.status == GoalStatus::ABORTED && contains(goal.reason, "at rest"),
+        "the move does not say that the arm must be at rest: " + goal.reason);
+  link().guide({});
+}
+
+// After a command that the robot missed, the next command steps the commanded speed, and the robot stops the arm with
+// joint_motion_generator_velocity_discontinuity. libfranka's rate limiter keeps each command within the FR3 limits from
+// the last command that the robot took.
+void the_position_loop_runs_under_the_libfranka_rate_limiter() {
+  Robot robot = make_robot();
+  robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.05));
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the position move is reached");
+  check(link().position_loop_limits_rate(), "the position loop runs without the rate limiter");
+  robot.stop();
+}
+
 void a_state_read_carries_the_mode_of_the_arm() {
   Robot robot = make_robot();
   check(robot.state().robot_mode == franka::RobotMode::kIdle, "an arm at rest reads Idle");
@@ -1349,6 +1416,14 @@ int main() {
        a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move},
       {"a_loop_that_waits_for_its_first_tick_reports_no_error", a_loop_that_waits_for_its_first_tick_reports_no_error},
       {"a_repeated_target_after_arrival_is_reached_again", a_repeated_target_after_arrival_is_reached_again},
+      {"after_the_torque_loop_the_position_loop_starts_only_with_the_arm_at_rest",
+       after_the_torque_loop_the_position_loop_starts_only_with_the_arm_at_rest},
+      {"an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once",
+       an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once},
+      {"a_position_move_while_the_arm_moves_aborts_with_no_reflex",
+       a_position_move_while_the_arm_moves_aborts_with_no_reflex},
+      {"the_position_loop_runs_under_the_libfranka_rate_limiter",
+       the_position_loop_runs_under_the_libfranka_rate_limiter},
       {"a_state_read_carries_the_mode_of_the_arm", a_state_read_carries_the_mode_of_the_arm},
       {"a_state_read_during_a_move_carries_the_mode_of_the_control_tick",
        a_state_read_during_a_move_carries_the_mode_of_the_control_tick},

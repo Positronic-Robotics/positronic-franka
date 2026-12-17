@@ -293,7 +293,8 @@ PYBIND11_MODULE(_franka, m) {
            "Apply a control mode (InternalImpedance | SoftwareImpedance): an equal mode is a no-op; a "
            "gains-only SoftwareImpedance change reaches the running torque loop without interrupting "
            "motion; any other change stops the control loop and the next motion command starts the "
-           "matching one. Raises RuntimeError when it must stop a loop that gets no robot state any more")
+           "matching one. A stop of the torque loop holds the arm until it is at rest, for at most 3 s. "
+           "Raises RuntimeError when it must stop a loop that gets no robot state any more")
       .def_property_readonly("control_mode", &positronic_franka::Robot::control_mode,
                              "Active control mode (InternalImpedance | SoftwareImpedance)")
       .def("state", &positronic_franka::Robot::state,
@@ -365,7 +366,8 @@ PYBIND11_MODULE(_franka, m) {
            "Never blocks — waiting inside the library would stop the caller's own loop from clearing "
            "robot errors, so a reflex mid-move would never be cleared. deadline_s bounds the move: "
            "the goal ABORTS if the arm has not settled by then; pass your own where reach, gains or "
-           "payload make the default wrong")
+           "payload make the default wrong. Under InternalImpedance a move starts a stopped position loop "
+           "only with the arm at rest: while a joint moves faster than 0.005 rad/s, the goal ABORTS at once")
       .def("goal", &positronic_franka::Robot::goal,
            "How the move in flight is going, without blocking: Goal(status, reason)")
       .def_property_readonly("relative_dynamics_factor",
