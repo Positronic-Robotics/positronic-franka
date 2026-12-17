@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.16] - 2026-12-17
+
 ### Added
 - `Desk.open_brakes` logs one info line when the brakes are open: the time of the unlock POST, and the time after it
   until all brakes read `Unlocked`. When an open blocks the caller for long, the line shows which step holds the time.
