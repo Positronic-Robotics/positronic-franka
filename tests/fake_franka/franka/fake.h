@@ -4,6 +4,8 @@
 // joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 // A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
+// The Robot constructor raises the calling thread to the top SCHED_FIFO priority where the process may, as libfranka
+// 0.21 does with kIgnore.
 
 #include <array>
 #include <atomic>
@@ -16,8 +18,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include <pthread.h>
+#include <sched.h>
 #include <time.h>
 
 #include <Eigen/Geometry>
@@ -174,6 +179,7 @@ class Link {
     recovery_held_ = false;
     motion_start_reflexes_ = 0;
     position_loop_limits_rate_ = false;
+    control_call_scheduling_ = {SCHED_OTHER, 0};
     cv_.notify_all();
   }
   // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
@@ -301,6 +307,11 @@ class Link {
     std::lock_guard<std::mutex> lk(mutex_);
     return position_loop_limits_rate_;
   }
+  // The scheduling policy and priority of the thread of the last control call.
+  std::pair<int, int> control_call_scheduling() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return control_call_scheduling_;
+  }
 
   // A joint position call. It ends with MOTION_START_REFLEX, and the arm in Reflex, when a joint moves faster than
   // MOTION_START_SPEED_LIMIT at its start.
@@ -324,6 +335,13 @@ class Link {
   void run(const std::function<Command(const RobotState&, Duration)>& callback) {
     Duration period(0);
     InControl in_control(*this);
+    {
+      int policy = SCHED_OTHER;
+      sched_param param{};
+      pthread_getschedparam(pthread_self(), &policy, &param);
+      std::lock_guard<std::mutex> lk(mutex_);
+      control_call_scheduling_ = {policy, param.sched_priority};
+    }
     while (true) {
       RobotState tick;
       // Whether tick() let this tick run; a switch to hand ticking during the callback counts no tick.
@@ -415,6 +433,7 @@ class Link {
   std::vector<double> callback_cpu_s_;
   int motion_start_reflexes_ = 0;
   bool position_loop_limits_rate_ = false;
+  std::pair<int, int> control_call_scheduling_{SCHED_OTHER, 0};
 };
 
 inline Link& link() {
@@ -426,7 +445,11 @@ inline Link& link() {
 
 class Robot {
  public:
-  Robot(const std::string&, RealtimeConfig) {}
+  Robot(const std::string&, RealtimeConfig) {
+    sched_param param{};
+    param.sched_priority = sched_get_priority_max(SCHED_FIFO);
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+  }
   Model loadModel() { return Model{}; }
   RobotState readOnce() { return fake::link().read_once(); }
   // The defaults are libfranka's.

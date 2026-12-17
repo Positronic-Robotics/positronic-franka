@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour.** The control thread runs at realtime priority, `SCHED_FIFO` 80, where the process may take it: its
+  `RLIMIT_RTPRIO` is 80 or more, for example under `LimitRTPRIO=80` in a systemd unit. Other work of the host then
+  no longer holds a tick back, and the robot gets each command in time. Where the kernel refuses it, the loop runs at
+  normal priority as before, and the first loop of each `Robot` logs one line that says so.
+- The thread that builds a `Robot` keeps its own scheduling. libfranka 0.21 raises that thread to `SCHED_FIFO` 99
+  where the process may, and each thread that it starts later inherits that priority. A Python thread then no longer
+  runs at realtime priority.
+
 ## [0.12.17] - 2026-12-17
 
 ### Fixed

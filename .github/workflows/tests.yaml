@@ -236,6 +236,21 @@ jobs:
             tests/test_robot_control_link.cpp *.o -o test_robot_control_link
           ./test_robot_control_link
 
+      # Once with realtime priority refused, then at an RLIMIT_RTPRIO of 80, as a unit that allows only the control
+      # thread its priority, and of 99, where the fake libfranka raises the thread that builds the Robot. prlimit sets
+      # the limit of this step's shell, and the test inherits it.
+      - name: Run the thread scheduling tests
+        run: |
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_thread_scheduling.cpp *.o -o test_thread_scheduling
+          ./test_thread_scheduling refused
+          sudo prlimit --pid $$ --rtprio=80:80
+          ./test_thread_scheduling allowed
+          sudo prlimit --pid $$ --rtprio=99:99
+          ./test_thread_scheduling allowed
+
   # The extension builds against the libfranka on the machine, so it is built here against each supported libfranka.
   # Ubuntu 24.04 is the system of the README; Ubuntu 22.04 is the system of the positronic hardware image.
   build:

@@ -24,6 +24,14 @@ does not load the other. When you change the libfranka of a machine, build the p
 for example `pip install --no-cache-dir --force-reinstall --no-deps positronic-franka`. A tool that caches built
 wheels (uv, pip) otherwise installs the old build again.
 
+## Realtime priority
+The robot needs a new command every 1 ms. The control thread asks for `SCHED_FIFO` priority 80 when it starts, so that
+other work of the host does not hold a tick back. The kernel gives it where the `RLIMIT_RTPRIO` of the process is 80 or
+more: for example `LimitRTPRIO=80` in the systemd unit that starts the process, or an `rtprio` line in
+`/etc/security/limits.d/` for a login. Where the kernel refuses it, the loop runs at normal priority and logs one line
+that says so. Only the control thread runs at realtime priority: the thread that builds the `Robot` keeps its own
+scheduling, also where libfranka raises it.
+
 ## Developer installation
 Build and install into your active virtual environment:
 
