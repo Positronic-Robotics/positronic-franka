@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.18] - 2026-12-17
+
 ### Changed
 - **Behaviour.** The control thread runs at realtime priority, `SCHED_FIFO` 80, where the process may take it: its
   `RLIMIT_RTPRIO` is 80 or more, for example under `LimitRTPRIO=80` in a systemd unit. Other work of the host then
