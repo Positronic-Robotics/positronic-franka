@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.17] - 2026-12-17
+
 ### Fixed
 - A position loop (`InternalImpedance`) starts only with the arm at rest. Franka starts a joint trajectory with the arm
   at rest, and before, a move back after a torque-loop episode could start while the arm still moved. The robot then
