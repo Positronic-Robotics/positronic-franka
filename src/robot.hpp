@@ -35,6 +35,7 @@
 #include "trajectory_generator.hpp"
 #include "arm_guards.hpp"
 #include "plan_check.hpp"
+#include "thread_scheduling.hpp"
 #include "workspace_bounds.hpp"
 
 namespace positronic_franka {
@@ -300,7 +301,7 @@ class Robot {
                  std::optional<sk::ArmModel> arm_model = std::nullopt)
       : loop_watch_(control_link_timeout_(control_link_timeout_s)),
         control_link_lost_(control_link_lost_message_(control_link_timeout_s)),
-        robot_(std::make_unique<franka::Robot>(ip, realtime_config)),
+        robot_(connect_(ip, realtime_config)),
         relative_dynamics_factor_(std::clamp(relative_dynamics_factor, 0.0001, 1.0)),
         clip_joint_targets_self_collision_(clip_joint_targets_self_collision),
         arm_model_(arm_model ? std::move(*arm_model) : fr3_arm_model()),
@@ -486,6 +487,7 @@ class Robot {
       const ControlMode mode = control_mode_;
       try {
         control_thread_ = std::thread([this, mode] {
+          take_control_thread_priority_();
           if (const auto* software = std::get_if<SoftwareImpedance>(&mode)) {
             this->run_joint_torque_control_(*software);
           } else {
@@ -642,6 +644,21 @@ private:
   double relative_dynamics_factor() const { return relative_dynamics_factor_; }
 
  private:
+  // libfranka 0.21 raises the thread that builds its Robot to SCHED_FIFO 99 where the process may, and each thread
+  // that the caller starts later inherits it. The caller keeps its own scheduling; only the control thread is raised.
+  static std::unique_ptr<franka::Robot> connect_(const std::string& ip, franka::RealtimeConfig realtime_config) {
+    const KeepThreadScheduling keep;
+    return std::make_unique<franka::Robot>(ip, realtime_config);
+  }
+
+  // Where the kernel refuses it, the loop runs at normal priority, and the first refusal of this Robot is reported.
+  void take_control_thread_priority_() {
+    const int refused = set_current_thread_scheduling({SCHED_FIFO, CONTROL_THREAD_PRIORITY});
+    if (refused != 0 && !control_thread_priority_refused_.exchange(true)) {
+      std::cerr << control_thread_priority_refused_message(refused) << std::endl;
+    }
+  }
+
   void run_joint_position_control_(InternalImpedance) {
     std::string thread_error;
     try {
@@ -1339,6 +1356,7 @@ private:
   std::unique_ptr<franka::Robot> robot_;
   std::unique_ptr<franka::Model> model_;
   std::thread control_thread_;
+  std::atomic<bool> control_thread_priority_refused_{false};
   std::atomic<bool> control_running_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> has_target_{false};
