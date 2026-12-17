@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- A position loop (`InternalImpedance`) starts only with the arm at rest. Franka starts a joint trajectory with the arm
+  at rest, and before, a move back after a torque-loop episode could start while the arm still moved. The robot then
+  stopped the arm with `joint_motion_generator_velocity_discontinuity` and held a fault until a recovery. The stop of
+  the torque loop now holds the arm until every joint is slower than 0.005 rad/s (it was 0.05 rad/s), for at most 3 s
+  (it was 1 s). A position move that would start a loop while a joint is faster aborts at once and says why.
+- The position loop runs with libfranka's rate limiter, as the torque loop does. After a command that the robot
+  missed, the next command is no longer a step of the commanded speed.
+
 ## [0.12.16] - 2026-12-17
 
 ### Added

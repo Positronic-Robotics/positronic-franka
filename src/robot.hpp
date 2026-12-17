@@ -49,9 +49,15 @@ namespace positronic_franka {
 // internal#162.
 constexpr double SETTLE_POSITION_TOLERANCE = 0.05;  // rad
 constexpr double SETTLE_VELOCITY_TOLERANCE = 0.05;  // rad/s
-// The stop-and-settle phase gives up after this many ticks (1 kHz), so an arm that never goes quiet
-// still releases the control loop.
-constexpr int SETTLE_TICKS_CAP = 1000;
+// A joint position motion starts only with every joint slower than this. Franka starts a joint trajectory with
+// q = q_c and dq_c = 0. A joint that moves at v while the first command holds still steps its speed by v in one 1 ms
+// tick: an acceleration of v / 1 ms, past the 10 rad/s^2 of FR3 when v > 0.01 rad/s. The robot then stops the arm with
+// joint_motion_generator_velocity_discontinuity.
+constexpr double MOTION_START_VELOCITY_TOLERANCE = 0.005;  // rad/s
+// The stop of the torque loop holds the arm until every joint is slower than MOTION_START_VELOCITY_TOLERANCE, so that
+// a position loop can start next. It gives up after this many ticks (1 kHz), so an arm that never goes quiet still
+// releases the control loop.
+constexpr int SETTLE_TICKS_CAP = 3000;
 // Deadline used when the caller names none. Generous for a joint move on this arm.
 constexpr double DEFAULT_MOVE_DEADLINE_S = 15.0;
 // A running control loop with no robot state for this long counts as stuck in libfranka. Far above any
@@ -445,6 +451,17 @@ class Robot {
         fail_goal_(goal_id, "robot reports an error, recover before commanding a move: " + robot_errors);
         return;
       }
+      // The robot stops a joint position motion that starts while the arm moves, and the arm then holds a fault.
+      if (preflight && std::holds_alternative<InternalImpedance>(control_mode_)) {
+        const double speed = Eigen::Map<const Vector7d>(preflight->dq.data()).cwiseAbs().maxCoeff();
+        if (!(speed < MOTION_START_VELOCITY_TOLERANCE)) {
+          std::ostringstream m;
+          m << "the arm moves at " << speed << " rad/s; a position move starts only at rest, below "
+            << MOTION_START_VELOCITY_TOLERANCE << " rad/s";
+          fail_goal_(goal_id, m.str());
+          return;
+        }
+      }
       stop_requested_.store(false);
       // Drop anything a dead loop left queued — no loop consumed it, and this call's own publish
       // comes below, so the replacement loop's first ticks must not see the stale target.
@@ -722,7 +739,10 @@ private:
           }
 
           return franka::JointPositions(pos);
-        });
+        },
+        // The rate limiter keeps each command within the FR3 limits from the last command that the robot took, so the
+        // command after one that the robot missed is not a step.
+        franka::ControllerMode::kJointImpedance, true /* limit_rate */, 100.0 /* cutoff_frequency */);
     } catch (const std::exception& e) {
       // Printed as well as reported: a streamed target arms no goal, so this is its only record.
       std::cerr << "Joint control thread error: " << e.what() << std::endl;
@@ -860,9 +880,10 @@ private:
           franka::Torques cmd(tau_arr);
 
           if (stopping) {
-            // The spring at ref = q plus damping brings the arm to rest; finish once settled (capped).
+            // The spring at ref = q plus damping brings the arm to rest; finish once at rest (capped).
             ++stop_ticks;
-            if (stop_has_settled(spring_limiter, dq, SETTLE_VELOCITY_TOLERANCE) || stop_ticks >= SETTLE_TICKS_CAP) {
+            if (stop_has_settled(spring_limiter, dq, MOTION_START_VELOCITY_TOLERANCE) ||
+                stop_ticks >= SETTLE_TICKS_CAP) {
               cmd.motion_finished = true;
             }
           }
