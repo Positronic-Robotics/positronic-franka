@@ -39,34 +39,18 @@ inline double checked_reference_share(double share) {
   return share;
 }
 
-// How far a joint range lies inside the curve range, rad, at its nearest side; 0 or less where it is not inside.
-struct Inset {
-  double rad = std::numeric_limits<double>::infinity();
-  Eigen::Index joint = 0;
-};
-
-// The least inset of [lower, upper] in the curve range of `limits`, over every joint.
-inline Inset least_inset(const sk::JointSpeedLimits& limits, const Eigen::VectorXd& lower,
-                         const Eigen::VectorXd& upper) {
-  Inset least;
-  for (Eigen::Index j = 0; j < lower.size(); ++j) {
-    const double rad = std::min(lower(j) - limits.lower(j), limits.upper(j) - upper(j));
-    if (rad < least.rad) least = {rad, j};
-  }
-  return least;
-}
-
 // The grid points of the envelope check over [lower, upper]: a spacing of at most half the least inset of that range
 // inside the curve range, as the check between two grid points needs a spacing under the inset.
 inline int envelope_points(const sk::JointSpeedLimits& limits, const Eigen::VectorXd& lower,
                            const Eigen::VectorXd& upper) {
-  const Inset inset = least_inset(limits, lower, upper);
-  const Eigen::Index j = inset.joint;
+  // The inset of each joint range in the curve range, rad, at its nearer side; 0 or less where it is not inside.
+  Eigen::Index j = 0;
+  const double inset = (lower - limits.lower).cwiseMin(limits.upper - upper).minCoeff(&j);
   std::ostringstream out;
   out << "the joint range of FR3 joint " << j + 1 << " [" << lower(j) << ", " << upper(j)
       << "] in the joint speed curve range [" << limits.lower(j) << ", " << limits.upper(j) << "] ";
-  if (!(inset.rad > 0)) throw ReferenceEnvelopeError(out.str() + "is not inside it");
-  const double points = std::ceil(2.0 * (upper - lower).maxCoeff() / inset.rad) + 1.0;
+  if (!(inset > 0)) throw ReferenceEnvelopeError(out.str() + "is not inside it");
+  const double points = std::ceil(2.0 * (upper - lower).maxCoeff() / inset) + 1.0;
   if (points > ENVELOPE_MOST_POINTS) throw ReferenceEnvelopeError(out.str() + "is too near its side for a check");
   return std::max(ENVELOPE_LEAST_POINTS, static_cast<int>(points));
 }

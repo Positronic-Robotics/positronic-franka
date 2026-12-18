@@ -305,7 +305,10 @@ class Robot {
                  double reference_share = MAX_REFERENCE_SHARE)
       : loop_watch_(control_link_timeout_(control_link_timeout_s)),
         control_link_lost_(control_link_lost_message_(control_link_timeout_s)),
-        joint_speed_limits_(checked_joint_speed_limits_(std::move(joint_speed_limits))),
+        joint_speed_limits_([&joint_speed_limits] {
+          if (joint_speed_limits) joint_speed_limits->check(7);
+          return std::move(joint_speed_limits);
+        }()),
         reference_share_(checked_reference_share(reference_share)),
         robot_(connect_(ip, realtime_config)),
         relative_dynamics_factor_(std::clamp(relative_dynamics_factor, 0.0001, 1.0)),
@@ -1457,11 +1460,6 @@ private:
   std::atomic<bool> has_new_gains_{false};
   // The speed cap and the range brake of the torque loop reference that passed the check against the robot's curve.
   std::optional<sk::RateLimits> reference_envelope_;
-
-  static std::optional<sk::JointSpeedLimits> checked_joint_speed_limits_(std::optional<sk::JointSpeedLimits> limits) {
-    if (limits) limits->check(7);
-    return limits;
-  }
 
   // Checks the reference envelope once per Robot, with no control loop running. The curve is the robot's own where it
   // reports one; else the header curve of the linked libfranka, on the numbers of joint_speed_limits_.
