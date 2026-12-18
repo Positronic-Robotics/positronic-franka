@@ -369,14 +369,34 @@ void a_position_move_is_taken_when_the_arm_moves_after_the_torque_loop_ended() {
 void a_position_move_while_the_arm_moves_aborts_with_no_reflex() {
   Robot robot = make_robot();
   link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  std::thread slows([] {
+    std::this_thread::sleep_for(milliseconds(200));
+    link().guide({0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0});
+  });
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.05));
   check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  slows.join();
   const auto goal = robot.goal();
   check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
   check(goal.status == GoalStatus::ABORTED && contains(goal.reason, "at rest"),
         "the move does not say that the arm must be at rest: " + goal.reason);
-  check(contains(goal.reason, "top joint speed of 0.03 to 0.03 rad/s; 0 were below"),
-        "the move does not give the speeds that it read: " + goal.reason);
+  check(contains(goal.reason, "0.03") && contains(goal.reason, "0.02"),
+        "the move does not give the speeds that it read during the wait: " + goal.reason);
+  link().guide({});
+}
+
+// A read that fails while a position move waits for rest aborts the move with the failure: the arm can still move.
+void a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move() {
+  Robot robot = make_robot();
+  link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  const Vector7d target = offset_on_joint_1(current_q(robot), 0.05);
+  link().fail_reads_after(3);
+  robot.set_target_joints(target);
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started after a failed read: " + goal.reason);
+  check(goal.status == GoalStatus::ABORTED && contains(goal.reason, franka::fake::LOST_READ),
+        "the move does not give the failed read: " + goal.reason);
   link().guide({});
 }
 
@@ -1483,6 +1503,8 @@ int main() {
        a_position_move_is_taken_when_the_arm_moves_after_the_torque_loop_ended},
       {"a_position_move_while_the_arm_moves_aborts_with_no_reflex",
        a_position_move_while_the_arm_moves_aborts_with_no_reflex},
+      {"a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move",
+       a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move},
       {"the_position_loop_runs_under_the_libfranka_rate_limiter",
        the_position_loop_runs_under_the_libfranka_rate_limiter},
       {"a_state_read_carries_the_mode_of_the_arm", a_state_read_carries_the_mode_of_the_arm},

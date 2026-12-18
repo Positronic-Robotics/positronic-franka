@@ -369,7 +369,8 @@ PYBIND11_MODULE(_franka, m) {
            "payload make the default wrong. Under InternalImpedance a move that starts a stopped position loop "
            "first waits for the arm to come to rest: 20 readings in a row with every joint slower than "
            "0.005 rad/s. It waits at most 1 s, with no move in flight and the GIL released; after that the goal "
-           "ABORTS with the speeds that it read. Every other call returns at once, so a move in flight never "
+           "ABORTS with the speeds that it read. A read that fails during the wait ABORTS the goal with the "
+           "failure. Every other call returns at once, so a move in flight never "
            "keeps the caller from clearing robot errors")
       .def("goal", &positronic_franka::Robot::goal,
            "How the move in flight is going, without blocking: Goal(status, reason)")

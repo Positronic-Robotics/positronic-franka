@@ -55,11 +55,6 @@ constexpr double SETTLE_VELOCITY_TOLERANCE = 0.05;  // rad/s
 // tick: an acceleration of v / 1 ms, past the 10 rad/s^2 of FR3 when v > 0.01 rad/s. The robot then stops the arm with
 // joint_motion_generator_velocity_discontinuity.
 constexpr double MOTION_START_VELOCITY_TOLERANCE = 0.005;  // rad/s
-// A position loop starts after this many readings in a row, at least 1 ms apart, find every joint slower than
-// MOTION_START_VELOCITY_TOLERANCE: one slow reading can come from an arm that still moves.
-constexpr int START_SLOW_READINGS = 20;
-// The longest wait of a position move from rest for those readings.
-constexpr std::chrono::milliseconds START_REST_WAIT{1000};
 // The stop of the torque loop holds the arm until every joint is slower than MOTION_START_VELOCITY_TOLERANCE, so that
 // a position loop can start next. It gives up after this many ticks (1 kHz), so an arm that never goes quiet still
 // releases the control loop.
@@ -447,14 +442,10 @@ class Robot {
       // Best effort — if the state read itself fails, let the loop report what is wrong.
       std::string robot_errors;
       std::optional<franka::RobotState> preflight;
-      std::optional<std::string> moving;
       try {
         preflight = read_robot_state_();
         if (const auto errors = preflight->current_errors; static_cast<bool>(errors)) {
           robot_errors = static_cast<std::string>(errors);
-        } else if (std::holds_alternative<InternalImpedance>(control_mode_)) {
-          // The robot stops a joint position motion that starts while the arm moves, and the arm then holds a fault.
-          moving = wait_for_rest_(*preflight);
         }
       } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
       }
@@ -462,9 +453,12 @@ class Robot {
         fail_goal_(goal_id, "robot reports an error, recover before commanding a move: " + robot_errors);
         return;
       }
-      if (moving) {
-        fail_goal_(goal_id, *moving);
-        return;
+      // The robot stops a joint position motion that starts while the arm moves, and the arm then holds a fault.
+      if (preflight && std::holds_alternative<InternalImpedance>(control_mode_)) {
+        if (const auto moving = wait_for_rest_(*preflight)) {
+          fail_goal_(goal_id, *moving);
+          return;
+        }
       }
       stop_requested_.store(false);
       // Drop anything a dead loop left queued — no loop consumed it, and this call's own publish
@@ -1308,8 +1302,15 @@ private:
     return Eigen::Map<const Vector7d>(rs.dq.data()).cwiseAbs().maxCoeff() < SETTLE_VELOCITY_TOLERANCE;
   }
 
+  // A position loop starts after this many readings in a row, at least 1 ms apart, find every joint slower than
+  // MOTION_START_VELOCITY_TOLERANCE: one slow reading can come from an arm that still moves.
+  static constexpr int START_SLOW_READINGS = 20;
+  // The longest wait of a position move from rest for those readings.
+  static constexpr std::chrono::milliseconds START_REST_WAIT{1000};
+
   // Reads the arm into `reading` until START_SLOW_READINGS readings in a row are slower than
-  // MOTION_START_VELOCITY_TOLERANCE. Returns nullopt then, or after START_REST_WAIT the abort reason with the speeds read.
+  // MOTION_START_VELOCITY_TOLERANCE. Returns nullopt then, or the abort reason: after START_REST_WAIT with the speeds
+  // read, or at a failed read, since the arm can still move.
   std::optional<std::string> wait_for_rest_(franka::RobotState& reading) {
     const auto started = std::chrono::steady_clock::now();
     int readings = 0, slow = 0, slow_run = 0, longest_slow_run = 0;
@@ -1328,7 +1329,11 @@ private:
       }
       if (std::chrono::steady_clock::now() - started >= START_REST_WAIT) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      reading = read_robot_state_();
+      try {
+        reading = read_robot_state_();
+      } catch (const std::exception& e) {
+        return std::string("a read of the arm failed while the position move waited for rest: ") + e.what();
+      }
     }
     std::ostringstream m;
     m << "the arm moves at " << speed << " rad/s; a position move starts only at rest, below "
