@@ -28,6 +28,7 @@
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
+#include <shared_kinematics/rest.hpp>
 
 #include "control_loop_watch.hpp"
 #include "franka_speed_curve.hpp"
@@ -417,7 +418,7 @@ class Robot {
   //
   // Starts the control loop if it is not running, then publishes the target to it. Both control
   // modes report the same way; how the arm gets there is the mode's business. A move that starts a
-  // position loop first waits up to START_REST_WAIT for rest; every other call returns at once.
+  // position loop first waits up to START_REST.timeout for rest; every other call returns at once.
   //
   // `deadline_s` bounds the move: it ABORTS if the arm has not settled by then. An argument, not a
   // constant, because reach, gains and payload decide what is reasonable and only the caller knows
@@ -1311,45 +1312,35 @@ private:
     return Eigen::Map<const Vector7d>(rs.dq.data()).cwiseAbs().maxCoeff() < SETTLE_VELOCITY_TOLERANCE;
   }
 
-  // A position loop starts after this many readings in a row, at least 1 ms apart, find every joint slower than
-  // MOTION_START_VELOCITY_TOLERANCE: one slow reading can come from an arm that still moves.
-  static constexpr int START_SLOW_READINGS = 20;
-  // The longest wait of a position move from rest for those readings.
-  static constexpr std::chrono::milliseconds START_REST_WAIT{1000};
+  // A position loop starts after 20 readings in a row, at least 1 ms apart, find every joint slower than
+  // MOTION_START_VELOCITY_TOLERANCE, in at most 1 s: one slow reading can come from an arm that still moves.
+  static constexpr shared_kinematics::RestRule START_REST{MOTION_START_VELOCITY_TOLERANCE, 20, 0.001, 1.0};
 
-  // Reads the arm into `reading` until START_SLOW_READINGS readings in a row are slower than
-  // MOTION_START_VELOCITY_TOLERANCE. Returns nullopt then, or the abort reason: after START_REST_WAIT with the speeds
-  // read, or at a failed read, since the arm can still move.
+  // Reads the arm into `reading` until the arm is at rest by START_REST. Returns nullopt then, or the abort reason:
+  // after the timeout with the speeds read, or at a failed read, since the arm can still move.
   std::optional<std::string> wait_for_rest_(franka::RobotState& reading) {
     const auto started = std::chrono::steady_clock::now();
-    int readings = 0, slow = 0, slow_run = 0, longest_slow_run = 0;
-    double speed = 0.0, lowest = std::numeric_limits<double>::infinity(), highest = 0.0;
-    while (true) {
-      speed = Eigen::Map<const Vector7d>(reading.dq.data()).cwiseAbs().maxCoeff();
-      ++readings;
-      lowest = std::min(lowest, speed);
-      highest = std::max(highest, speed);
-      if (speed < MOTION_START_VELOCITY_TOLERANCE) {
-        ++slow;
-        longest_slow_run = std::max(longest_slow_run, ++slow_run);
-        if (slow_run >= START_SLOW_READINGS) return std::nullopt;
-      } else {
-        slow_run = 0;
-      }
-      if (std::chrono::steady_clock::now() - started >= START_REST_WAIT) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      try {
-        reading = read_robot_state_();
-      } catch (const std::exception& e) {
-        return std::string("a read of the arm failed while the position move waited for rest: ") + e.what();
-      }
+    bool first = true;
+    shared_kinematics::RestWait wait;
+    try {
+      wait = shared_kinematics::wait_for_rest(
+          START_REST,
+          [&]() -> Eigen::VectorXd {
+            if (!first) reading = read_robot_state_();
+            first = false;
+            return Eigen::Map<const Vector7d>(reading.dq.data());
+          },
+          [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(); },
+          [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); });
+    } catch (const std::exception& e) {
+      return std::string("a read of the arm failed while the position move waited for rest: ") + e.what();
     }
+    if (wait.at_rest) return std::nullopt;
     std::ostringstream m;
-    m << "the arm moves at " << speed << " rad/s; a position move starts only at rest, below "
-      << MOTION_START_VELOCITY_TOLERANCE << " rad/s. In "
-      << std::chrono::duration<double>(START_REST_WAIT).count() << " s of waiting, " << readings
-      << " readings found a top joint speed of " << lowest << " to " << highest << " rad/s; " << slow
-      << " were below " << MOTION_START_VELOCITY_TOLERANCE << " rad/s, at most " << longest_slow_run << " in a row";
+    m << "the arm moves at " << wait.last << " rad/s; a position move starts only at rest, below "
+      << START_REST.max_speed << " rad/s. In " << START_REST.timeout << " s of waiting, " << wait.readings
+      << " readings found a top joint speed of " << wait.lowest << " to " << wait.highest << " rad/s; " << wait.slow
+      << " were below " << START_REST.max_speed << " rad/s, at most " << wait.longest_run << " in a row";
     return m.str();
   }
 
