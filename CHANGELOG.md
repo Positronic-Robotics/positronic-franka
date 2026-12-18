@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.12.21] - 2026-12-19
+
+### Changed
+- **Behaviour.** With `joint_speed_limits`, the `SoftwareImpedance` torque loop moves its reference toward a joint
+  limit at most at `reference_share` of the robot's joint speed curve, at the start and at the end of each tick. The
+  reference steps through `shared_kinematics.RateLimiter` with the range brake of that share. Far from the limits it
+  moves as before: a straight joint line at `max_reference_speed`, all joints arrive together. A joint near its limit
+  slows the whole move on its line. Before, the reference moved at the flat `max_reference_speed` up to the limit, and
+  the speed of a joint near its limit could pass the curve of the robot.
+- **Behaviour.** The torque loop clamps each new target to the goal range from the live reference: the joint range less
+  a band at each limit where the brake stops the reference. On the numbers of the libfranka 0.15 header at share 0.8
+  the band is 6.4 to 14.0 mrad wide. The reference lands at the edge of the goal range, and the move ends `BOUNDED`. `State.committed_target` becomes the
+  clamped target, so a joint delta after it starts there. A joint that is already in the band does not move deeper
+  toward its limit, and a hold there is reached at once.
+- **Behaviour.** With no `joint_speed_limits`, `SoftwareImpedance` runs on the same rate limiter with no range brake,
+  and the first such mode of a `Robot` logs a warning. A later release refuses the mode without `joint_speed_limits`.
+  Two things differ from 0.12.20 there: a target past the joint range clamps to the range and the move ends `BOUNDED`,
+  and a tick longer than 10 ms moves the reference as far as a 10 ms tick does.
+- A move that ends at its deadline, and a joint target that the trajectory planner refuses, now take no heap memory
+  on the control thread: the loop stores a code, and `goal()` gives the reason text as before.
+
+### Added
+- `State.reference_braked_ticks` and `State.reference_band_clamps`, per joint since the start of the `Robot`: the
+  torque loop ticks that the range brake slowed the reference, and the targets that the loop clamped to the goal range.
+- `Robot.reference_travel_s(q_from, target, mode)`: the time in which the torque loop of a `SoftwareImpedance` mode
+  moves its reference from `q_from` to `target` at 1 kHz, with its speed cap and its range brake. The mode need not be
+  in force. Before the first `SoftwareImpedance` mode checks the robot's curve, it takes the curve of
+  `joint_speed_limits`.
+
 ## [0.12.20] - 2026-12-19
 
 ### Added

@@ -61,19 +61,6 @@ inline bool stop_has_settled(const SpringTorqueRateLimiter& spring_limiter, cons
   return !spring_limiter.ramping() && dq.cwiseAbs().maxCoeff() < velocity_tolerance;
 }
 
-// Moves the spring reference q_d toward `target` in a straight line in joint space, as far as `max_speed`
-// (rad/s, per joint) allows in `dt`. All joints arrive together. The result is `target` once it is within one step.
-inline Vector7d move_reference_toward(const Vector7d& ref, const Vector7d& target, const Vector7d& max_speed,
-                                      double dt) {
-  const Vector7d remaining = target - ref;
-  double fraction = 1.0;
-  for (int i = 0; i < 7; ++i) {
-    const double step = max_speed(i) * dt;
-    if (std::abs(remaining(i)) > step) fraction = std::min(fraction, step / std::abs(remaining(i)));
-  }
-  return fraction == 1.0 ? target : Vector7d(ref + fraction * remaining);
-}
-
 // Shortens the step of q_d from `ref` to `next` so that a point on the tool moves at most `max_point_speed` (m/s)
 // in `dt`. `J_point` is the point's translational zero Jacobian at `ref`. The step keeps its joint-space direction,
 // so the joints still arrive together.

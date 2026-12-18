@@ -1,6 +1,7 @@
-// Checks the Python surface of the reference envelope check: the joint_speed_limits and reference_share arguments of
-// Robot and ReferenceEnvelopeError. The test embeds Python and builds the _franka module on the fake libfranka in
-// tests/fake_franka. The bindings-gil job of .github/workflows/tests.yaml builds it.
+// Checks the Python surface of the torque loop reference: the joint_speed_limits and reference_share arguments of
+// Robot, ReferenceEnvelopeError, reference_travel_s and the reference counts of the state. The test embeds Python and
+// builds the _franka module on the fake libfranka in tests/fake_franka. The bindings-gil job of
+// .github/workflows/tests.yaml builds it.
 
 #include <pybind11/embed.h>
 
@@ -65,6 +66,17 @@ assert robot.control_mode == _franka.InternalImpedance(), robot.control_mode
 robot = _franka.Robot('fake', joint_speed_limits=limits)
 robot.set_control_mode(_franka.SoftwareImpedance())
 assert isinstance(robot.control_mode, _franka.SoftwareImpedance), robot.control_mode
+)"},
+    {"the_travel_time_of_a_mode_and_the_reference_counts_reach_python", R"(
+robot = _franka.Robot('fake', joint_speed_limits=limits)
+q = robot.state().q
+target = q.copy()
+target[0] -= 0.3
+fast = robot.reference_travel_s(q, target, _franka.SoftwareImpedance())
+slow = robot.reference_travel_s(q, target, _franka.SoftwareImpedance(max_reference_speed=[1.0] * 7))
+assert abs(fast - 0.2) < 1.5e-3 and abs(slow - 0.3) < 1.5e-3, (fast, slow)
+st = robot.state()
+assert list(st.reference_braked_ticks) == [0] * 7 and list(st.reference_band_clamps) == [0] * 7
 )"},
 };
 

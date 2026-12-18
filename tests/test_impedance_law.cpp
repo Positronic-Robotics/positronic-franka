@@ -1,23 +1,29 @@
-// Checks the software impedance law in impedance_law.hpp. Needs only Eigen, not libfranka:
-//   g++ -std=c++17 -I src $(pkg-config --cflags eigen3) tests/test_impedance_law.cpp -o test_impedance_law
-//   ./test_impedance_law
+// Checks the software impedance law in impedance_law.hpp, and the torque loop reference on the rate limiter of the
+// shared kinematics core. Needs Eigen and the headers and tests of the core, not libfranka. The impedance-law job of
+// .github/workflows/tests.yaml builds it and runs it from the repository root, which holds tests/data.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "fr3_arm.hpp"
+#include "fr3_speed_limits.hpp"
 #include "impedance_law.hpp"
+#include "reference_envelope.hpp"
 
 namespace {
 
+namespace sk = shared_kinematics;
 using positronic_franka::impedance_torque;
 using positronic_franka::limit_tool_point_speed;
-using positronic_franka::move_reference_toward;
 using positronic_franka::stop_has_settled;
 using positronic_franka::Matrix7d;
 using positronic_franka::SpringTorqueRateLimiter;
@@ -271,6 +277,41 @@ void a_stop_of_a_moving_arm_ramps_out_the_old_spring_torque_at_the_cap() {
 }
 
 const Vector7d REFERENCE_SPEED = (Vector7d() << 1.5, 1.5, 1.5, 1.5, 1.2, 1.0, 2.0).finished();
+const Vector7d AT_REST = Vector7d::Zero();
+
+// The torque loop reference at the speed caps `speed` on the FR3 joint range, with the range brake at 0.8 of the FR3
+// curve of libfranka 0.15.3.
+sk::RateLimiter reference_limiter(const Vector7d& speed = REFERENCE_SPEED) {
+  const sk::Chain chain = positronic_franka::fr3_chain();
+  const sk::RateLimits base = positronic_franka::reference_base(speed, chain.lower_limits(), chain.upper_limits());
+  return sk::RateLimiter(sk::within_share(base, fr3_speed_limits(), 0.8));
+}
+
+// One tick of the torque loop reference, as robot.hpp steps it.
+Vector7d reference_step(const sk::RateLimiter& limiter, const Vector7d& ref, const Vector7d& target, double dt,
+                        sk::RateStep& step) {
+  limiter.step_into(ref, AT_REST, target, dt, step);
+  return step.q;
+}
+
+Vector7d reference_step(const sk::RateLimiter& limiter, const Vector7d& ref, const Vector7d& target, double dt) {
+  sk::RateStep step(7);
+  return reference_step(limiter, ref, target, dt, step);
+}
+
+// The reference step of the torque loop before the range brake: a straight joint line at the flat cap.
+Vector7d flat_cap_step(const Vector7d& ref, const Vector7d& target, const Vector7d& max_speed, double dt) {
+  const Vector7d remaining = target - ref;
+  double fraction = 1.0;
+  for (int i = 0; i < 7; ++i) {
+    const double step = max_speed(i) * dt;
+    if (std::abs(remaining(i)) > step) fraction = std::min(fraction, step / std::abs(remaining(i)));
+  }
+  return fraction == 1.0 ? target : Vector7d(ref + fraction * remaining);
+}
+
+// A pose inside the FR3 joint range, at least 0.9 rad from each limit, where the brake does not slow 1.5 rad/s.
+const Vector7d START = (Vector7d() << -1.1, -0.7, -0.3, -1.6, 0.5, 1.9, 1.3).finished();
 
 // A jump of 2.4 rad on joint 5 against 0.3 rad or less elsewhere: joint 5 at 1.2 rad/s sets the pace.
 Vector7d far_target(const Vector7d& start) {
@@ -280,29 +321,28 @@ Vector7d far_target(const Vector7d& start) {
 }
 
 void the_reference_moves_to_a_far_target_at_the_capped_speed_on_a_straight_line() {
-  const Vector7d start = Vector7d::LinSpaced(-1.1, 1.3);
-  const Vector7d target = far_target(start);
+  const sk::RateLimiter limiter = reference_limiter();
+  const Vector7d target = far_target(START);
   const double dt = 1e-3;
-  Vector7d ref = start;
+  Vector7d ref = START;
   for (int tick = 1; tick <= 1000; ++tick) {
-    const Vector7d next = move_reference_toward(ref, target, REFERENCE_SPEED, dt);
+    const Vector7d next = reference_step(limiter, ref, target, dt);
     check(((next - ref).cwiseAbs().array() <= REFERENCE_SPEED.array() * dt + 1e-12).all(),
           "tick " + std::to_string(tick) + ": a joint moved faster than its cap");
     ref = next;
   }
   // After 1 s joint 5 has moved 1.2 rad, half of its 2.4 rad, and every other joint half of its jump.
-  check(((ref - (start + 0.5 * (target - start))).cwiseAbs().array() < 1e-9).all(),
+  check(((ref - (START + 0.5 * (target - START))).cwiseAbs().array() < 1e-9).all(),
         "after 1 s every joint is halfway along the line");
 }
 
 void a_far_target_is_reached_exactly_when_the_slowest_joint_arrives() {
-  const Vector7d start = Vector7d::LinSpaced(-1.1, 1.3);
-  const Vector7d target = far_target(start);
-  const double dt = 1e-3;
-  Vector7d ref = start;
+  const sk::RateLimiter limiter = reference_limiter();
+  const Vector7d target = far_target(START);
+  Vector7d ref = START;
   int ticks = 0;
   while (ref != target && ticks < 10000) {
-    ref = move_reference_toward(ref, target, REFERENCE_SPEED, dt);
+    ref = reference_step(limiter, ref, target, 1e-3);
     ++ticks;
   }
   check(ref == target, "the reference reaches the target bit for bit");
@@ -311,25 +351,168 @@ void a_far_target_is_reached_exactly_when_the_slowest_joint_arrives() {
 }
 
 void a_target_within_one_step_is_reached_on_that_tick() {
-  const Vector7d start = Vector7d::LinSpaced(-1.1, 1.3);
-  const Vector7d target = start + Vector7d::Constant(0.0009);  // below 1.0 rad/s * 1 ms on every joint
-  check(move_reference_toward(start, target, REFERENCE_SPEED, 1e-3) == target, "a small step lands on the target");
+  const Vector7d target = START + Vector7d::Constant(0.0009);  // below 1.0 rad/s * 1 ms on every joint
+  check(reference_step(reference_limiter(), START, target, 1e-3) == target, "a small step lands on the target");
 }
 
 void a_new_target_mid_move_turns_the_reference_from_where_it_is() {
-  const Vector7d start = Vector7d::Zero();
-  Vector7d ref = start;
-  for (int tick = 0; tick < 100; ++tick) ref = move_reference_toward(ref, far_target(start), REFERENCE_SPEED, 1e-3);
+  const sk::RateLimiter limiter = reference_limiter();
+  Vector7d ref = START;
+  for (int tick = 0; tick < 100; ++tick) ref = reference_step(limiter, ref, far_target(START), 1e-3);
   const Vector7d turned_at = ref;
-  const Vector7d next = move_reference_toward(ref, start, REFERENCE_SPEED, 1e-3);
+  const Vector7d next = reference_step(limiter, ref, START, 1e-3);
   check(((next - turned_at).cwiseAbs().array() <= REFERENCE_SPEED.array() * 1e-3 + 1e-12).all(),
         "the turn does not jump the reference");
-  check((next - start).norm() < (turned_at - start).norm(), "the reference heads back to the new target");
+  check((next - START).norm() < (turned_at - START).norm(), "the reference heads back to the new target");
 }
 
 void a_zero_period_leaves_the_reference_where_it_is() {
-  const Vector7d start = Vector7d::LinSpaced(-1.1, 1.3);
-  check(move_reference_toward(start, far_target(start), REFERENCE_SPEED, 0.0) == start, "no time, no move");
+  check(reference_step(reference_limiter(), START, far_target(START), 0.0) == START, "no time, no move");
+}
+
+// A late tick counts at most REFERENCE_MAX_DT: 10 ms of a 50 ms gap.
+void a_tick_over_the_most_step_time_counts_that_time() {
+  const Vector7d next = reference_step(reference_limiter(), START, far_target(START), 0.05);
+  const Vector7d expected =
+      flat_cap_step(START, far_target(START), REFERENCE_SPEED, positronic_franka::REFERENCE_MAX_DT);
+  check((next - expected).cwiseAbs().maxCoeff() < 1e-12, "a 50 ms tick moves " + std::to_string((next - START)(4)) +
+                                                              " rad on joint 5, not 12 mrad");
+}
+
+// The recorded teleop stream in tests/data, read from the repository root: the time in ms, then the targets.
+std::vector<std::pair<int, Vector7d>> teleop_joint_targets() {
+  const char* path = "tests/data/teleop_joint_targets.txt";
+  std::ifstream in(path);
+  check(in.good(), std::string("cannot read ") + path + " from the working directory");
+  std::vector<std::pair<int, Vector7d>> targets;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream row(line);
+    std::pair<int, Vector7d> target;
+    row >> target.first;
+    for (int i = 0; i < 7; ++i) row >> target.second(i);
+    check(!row.fail(), std::string("a bad line in ") + path);
+    targets.push_back(target);
+  }
+  return targets;
+}
+
+// Far from the joint limits the brake slows nothing: on each tick of a recorded teleop stream, at 1.5 rad/s, the step
+// of the reference equals the flat cap step from the same point to 1e-12 rad.
+void far_from_the_limits_each_tick_of_a_teleop_stream_steps_as_the_flat_cap() {
+  const Vector7d cap = Vector7d::Constant(1.5);
+  const sk::RateLimiter limiter = reference_limiter(cap);
+  const std::vector<std::pair<int, Vector7d>> targets = teleop_joint_targets();
+  sk::RateStep step(7);
+  Vector7d ref = targets.front().second;
+  int tick = 0;
+  double worst = 0.0;
+  for (std::size_t i = 1; i < targets.size(); ++i)
+    for (; tick < targets[i].first; ++tick) {
+      const Vector7d flat = flat_cap_step(ref, targets[i].second, cap, 1e-3);
+      ref = reference_step(limiter, ref, targets[i].second, 1e-3, step);
+      check(step.joint_limit.empty(), "the brake slows tick " + std::to_string(tick));
+      worst = std::max(worst, (ref - flat).cwiseAbs().maxCoeff());
+    }
+  check(tick > 9000, "the stream plays " + std::to_string(tick) + " ticks");
+  check(worst <= 1e-12, "a tick differs from the flat cap step by " + std::to_string(worst) + " rad");
+}
+
+// The speeds of the step from `from` to `to` in `dt` toward each side, against 0.8 of the FR3 curve of libfranka
+// 0.15.3 at both ends of the step. Returns the worst share of the curve; a speed above 0 where the curve is at or under
+// 0 fails the check.
+double worst_share_of_the_curve(const Vector7d& from, const Vector7d& to, double dt) {
+  const Vector7d speed = (to - from) / dt;
+  double worst = 0.0;
+  for (const Vector7d& q : {from, to}) {
+    Eigen::VectorXd down(7), up(7);
+    sk::speed_limits_at(fr3_speed_limits(), q, down, up);
+    for (int j = 0; j < 7; ++j) {
+      const double curve = speed(j) > 0 ? up(j) : -down(j);
+      const double v = std::abs(speed(j));
+      if (v == 0.0) continue;
+      check(curve > 0.0, "joint " + std::to_string(j + 1) + " moves at " + std::to_string(v) +
+                             " rad/s where the curve is at or under 0");
+      check(v <= 0.8 * curve + 1e-12, "joint " + std::to_string(j + 1) + " moves at " + std::to_string(v / curve) +
+                                          " of the curve");
+      worst = std::max(worst, v / curve);
+    }
+  }
+  return worst;
+}
+
+// The reference toward the joint 3 lower limit from -2.80 rad: at most 0.8 of the curve at both ends of each tick, on
+// its straight line, not past the limit, and at rest on the goal edge. The first tick is the brake law by hand.
+void toward_the_joint_3_lower_limit_the_reference_keeps_0_8_of_the_curve_on_its_line() {
+  const sk::RateLimiter limiter = reference_limiter(Vector7d::Constant(1.5));
+  Vector7d start = START;
+  start(2) = -2.80;
+  Vector7d target = start;
+  target(2) = -2.95;
+  target(0) += 0.05;
+  const double dt = 1e-3;
+  const Vector7d first = reference_step(limiter, start, target, dt);
+  // d = 0.1007 rad to the URDF limit, a = 0.64 * 3.5, c = 0.8 * (0.2 + 0.001): (v + c)^2 = 2 a (d - v dt).
+  const double a = 0.64 * 3.5, c = 0.8 * 0.201, d = -2.80 + 2.9007, b = a * dt + c;
+  const double rest = d - c * c / (2 * a);
+  const double by_hand = 2 * a * rest / (std::sqrt(b * b + 2 * a * rest) + b);
+  check(std::abs((start(2) - first(2)) / dt - by_hand) < 1e-9,
+        "the first tick moves joint 3 at " + std::to_string((start(2) - first(2)) / dt) + " rad/s, not " +
+            std::to_string(by_hand));
+  check(by_hand < 0.6, "the brake does not slow the first tick below the flat cap");
+  const double edge = limiter.goal_lower()(2);
+  // The line to the target in the goal range, as the torque loop clamps it.
+  const Vector7d line = Vector7d(limiter.goal_within_range(start, target)) - start;
+  Vector7d ref = start;
+  for (int tick = 0; tick < 5000 && ref(2) != edge; ++tick) {
+    const Vector7d next = reference_step(limiter, ref, target, dt);
+    worst_share_of_the_curve(ref, next, dt);
+    const Vector7d off = (next - start) - (next - start).dot(line) / line.squaredNorm() * line;
+    check(off.norm() < 1e-12, "tick " + std::to_string(tick) + " leaves the straight line by " +
+                                  std::to_string(off.norm()) + " rad");
+    check(next(2) >= positronic_franka::FR3_JOINT_LOWER_LIMITS[2], "joint 3 passes its limit");
+    ref = next;
+  }
+  check(ref(2) == edge, "joint 3 rests at " + std::to_string(ref(2)) + ", not on the goal edge");
+}
+
+// A joint 21 mrad from its limit that moves away from it keeps the flat cap.
+void a_joint_near_its_limit_that_moves_away_keeps_the_flat_cap() {
+  Vector7d start = START;
+  start(2) = positronic_franka::FR3_JOINT_UPPER_LIMITS[2] - 0.021;
+  Vector7d target = start;
+  target(2) -= 0.5;
+  const Vector7d next = reference_step(reference_limiter(Vector7d::Constant(1.5)), start, target, 1e-3);
+  check(std::abs((start(2) - next(2)) / 1e-3 - 1.5) < 1e-9, "joint 3 moves away at " +
+                                                              std::to_string((start(2) - next(2)) / 1e-3) + " rad/s");
+}
+
+// Each joint toward each limit, from 0.6 rad inside it at the flat cap and at 1 ms and 10 ms ticks: at most 0.8 of the
+// curve at both ends of each tick, never past the limit, and at rest on the goal edge.
+void each_joint_toward_each_limit_keeps_0_8_of_the_curve_and_rests_on_the_goal_edge() {
+  const sk::RateLimiter limiter = reference_limiter(Vector7d::Constant(2.0));
+  double worst = 0.0;
+  for (const double dt : {1e-3, 1e-2})
+    for (int j = 0; j < 7; ++j)
+      for (const bool upper : {false, true}) {
+        const double limit =
+            upper ? positronic_franka::FR3_JOINT_UPPER_LIMITS[j] : positronic_franka::FR3_JOINT_LOWER_LIMITS[j];
+        const double edge = upper ? limiter.goal_upper()(j) : limiter.goal_lower()(j);
+        Vector7d ref = START;
+        ref(j) = limit + (upper ? -0.6 : 0.6);
+        Vector7d target = ref;
+        target(j) = limit;
+        int tick = 0;
+        for (; tick < 20000 && ref(j) != edge; ++tick) {
+          const Vector7d next = reference_step(limiter, ref, target, dt);
+          worst = std::max(worst, worst_share_of_the_curve(ref, next, dt));
+          check(upper ? next(j) <= limit : next(j) >= limit, "joint " + std::to_string(j + 1) + " passes its limit");
+          ref = next;
+        }
+        check(ref(j) == edge, "joint " + std::to_string(j + 1) + " does not rest on its goal edge");
+      }
+  check(worst > 0.79, "no tick comes near 0.8 of the curve: " + std::to_string(worst));
 }
 
 // A dense translational Jacobian of a tool point, m/rad.
@@ -376,13 +559,13 @@ void a_joint_that_does_not_move_the_tool_point_is_not_slowed_by_its_cap() {
 }
 
 void a_tool_point_capped_move_reaches_the_target_bit_for_bit() {
-  const Vector7d start = Vector7d::LinSpaced(-1.1, 1.3);
-  const Vector7d target = start + step_at_point_speed(TOOL_POINT_SPEED) * 500.0;  // the point moves 0.35 m
+  const sk::RateLimiter limiter = reference_limiter();
+  const Vector7d target = START + step_at_point_speed(TOOL_POINT_SPEED) * 500.0;  // the point moves 0.35 m
   const double dt = 1e-3;
-  Vector7d ref = start;
+  Vector7d ref = START;
   int ticks = 0;
   while (ref != target && ticks < 10000) {
-    const Vector7d next = limit_tool_point_speed(ref, move_reference_toward(ref, target, REFERENCE_SPEED, dt),
+    const Vector7d next = limit_tool_point_speed(ref, reference_step(limiter, ref, target, dt),
                                                  tool_point_jacobian(), TOOL_POINT_SPEED, dt);
     check((tool_point_jacobian() * (next - ref)).norm() <= TOOL_POINT_SPEED * dt + 1e-12,
           "tick " + std::to_string(ticks) + ": the tool point moved faster than its cap");
@@ -423,6 +606,15 @@ int main() {
       {"a_new_target_mid_move_turns_the_reference_from_where_it_is",
        a_new_target_mid_move_turns_the_reference_from_where_it_is},
       {"a_zero_period_leaves_the_reference_where_it_is", a_zero_period_leaves_the_reference_where_it_is},
+      {"a_tick_over_the_most_step_time_counts_that_time", a_tick_over_the_most_step_time_counts_that_time},
+      {"far_from_the_limits_each_tick_of_a_teleop_stream_steps_as_the_flat_cap",
+       far_from_the_limits_each_tick_of_a_teleop_stream_steps_as_the_flat_cap},
+      {"toward_the_joint_3_lower_limit_the_reference_keeps_0_8_of_the_curve_on_its_line",
+       toward_the_joint_3_lower_limit_the_reference_keeps_0_8_of_the_curve_on_its_line},
+      {"a_joint_near_its_limit_that_moves_away_keeps_the_flat_cap",
+       a_joint_near_its_limit_that_moves_away_keeps_the_flat_cap},
+      {"each_joint_toward_each_limit_keeps_0_8_of_the_curve_and_rests_on_the_goal_edge",
+       each_joint_toward_each_limit_keeps_0_8_of_the_curve_and_rests_on_the_goal_edge},
       {"a_tool_point_step_over_its_cap_is_cut_to_the_cap_on_the_same_line",
        a_tool_point_step_over_its_cap_is_cut_to_the_cap_on_the_same_line},
       {"a_tool_point_step_under_its_cap_keeps_the_joint_step", a_tool_point_step_under_its_cap_keeps_the_joint_step},

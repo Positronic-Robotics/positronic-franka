@@ -252,7 +252,18 @@ PYBIND11_MODULE(_franka, m) {
           "committed_target",
           [](const positronic_franka::State& s) { return s.committed_target; },
           "The target (7,) of the last joint move after the guard, or where a brake before a side stops it. None "
-          "before the first move");
+          "before the first move")
+      .def_property_readonly(
+          "reference_braked_ticks",
+          [](const positronic_franka::State& s) { return s.reference_braked_ticks; },
+          "Per joint (7,): how many torque-loop ticks the joint range brake slowed the reference, since the start of "
+          "the Robot")
+      .def_property_readonly(
+          "reference_band_clamps",
+          [](const positronic_franka::State& s) { return s.reference_band_clamps; },
+          "Per joint (7,): how many targets the torque loop clamped to the goal range, since the start of the Robot. "
+          "The goal range is the joint range less a band at each limit where the range brake stops the reference; "
+          "such a move ends BOUNDED at the clamped target");
 
   py::class_<positronic_franka::Robot>(m, "Robot",
                                       "A connection to one arm. The constructor, set_control_mode, "
@@ -298,8 +309,11 @@ PYBIND11_MODULE(_franka, m) {
            "joint_speed_limits: the maker's FR3 joint speed curve, a shared_kinematics.JointSpeedLimits "
            "(shared_kinematics.arm_table('fr3').joint_speed.limits()). The first SoftwareImpedance mode checks once "
            "that a reference at reference_share of the robot's curve fits that curve: the curve the robot reports "
-           "with libfranka 0.21, else the curve of the libfranka header on these numbers. None, the default, checks "
-           "nothing. reference_share: above 0 and at most 0.8, the default")
+           "with libfranka 0.21, else the curve of the libfranka header on these numbers. The torque loop then moves "
+           "its reference toward a joint limit at most at reference_share of that curve, and clamps a target to the "
+           "goal range. None, the default, checks nothing, and the torque loop reference has no range brake: it "
+           "clamps a target to the joint range, and warns once. A later release refuses SoftwareImpedance with no "
+           "joint_speed_limits. reference_share: above 0 and at most 0.8, the default")
       .def("set_workspace_bounds", &positronic_franka::Robot::set_workspace_bounds, py::arg("bounds"),
            "Set the WorkspaceBounds, or None for no bounds, and start a new guard report in the state. Only at "
            "rest: raises RuntimeError while a move is in flight or the arm moves")
@@ -392,6 +406,13 @@ PYBIND11_MODULE(_franka, m) {
            "keeps the caller from clearing robot errors")
       .def("goal", &positronic_franka::Robot::goal,
            "How the move in flight is going, without blocking: Goal(status, reason)")
+      .def("reference_travel_s", &positronic_franka::Robot::reference_travel_s, py::arg("q_from"), py::arg("target"),
+           py::arg("mode"),
+           "The time, s, in which the torque loop of the SoftwareImpedance mode `mode` moves its reference from "
+           "q_from (7,) at rest to target (7,), or to the goal range for a target past it, at 1 kHz: its "
+           "max_reference_speed, and near a joint limit its range brake. The mode need not be in force. Before the "
+           "first SoftwareImpedance mode checks the robot curve, it takes the curve of joint_speed_limits. Infinity "
+           "past 60 s")
       .def_property_readonly("relative_dynamics_factor",
                              &positronic_franka::Robot::relative_dynamics_factor,
                              "Fixed factor scaling max vel/acc/jerk for Ruckig (0.05..1.0)")
