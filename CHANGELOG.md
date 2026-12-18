@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.19] - 2026-12-18
+
 ### Fixed
 - A position move that starts a position loop (`InternalImpedance`) waits for the arm to come to rest. The loop starts
   when 20 readings in a row, at least 1 ms apart, find every joint slower than 0.005 rad/s. Before, one reading
