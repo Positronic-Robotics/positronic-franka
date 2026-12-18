@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 
 namespace positronic_franka {
 
@@ -83,6 +84,28 @@ inline Vector7d limit_tool_point_speed(const Vector7d& ref, const Vector7d& next
   const double allowed = max_point_speed * dt;
   return point_step > allowed ? Vector7d(ref + (allowed / point_step) * step) : next;
 }
+
+// The compliance g^T Kp^+ g of a spring stiffness Kp along a joint direction g. Kp is positive semidefinite: with the
+// joint half of the gains off it is singular along the self-motion of the arm. A stiffness under a millionth of the
+// stiffest counts as none, so a direction with only such stiffness has compliance 0.
+class SpringCompliance {
+ public:
+  explicit SpringCompliance(const Eigen::Matrix<double, 7, 7>& Kp) : eig_(Kp) {
+    floor_ = 1e-6 * eig_.eigenvalues().maxCoeff();
+  }
+  double along(const Eigen::Matrix<double, 7, 1>& g) const {
+    double compliance = 0.0;
+    for (int i = 0; i < 7; ++i) {
+      const double stiffness = eig_.eigenvalues()(i);
+      if (stiffness > floor_) compliance += std::pow(eig_.eigenvectors().col(i).dot(g), 2) / stiffness;
+    }
+    return compliance;
+  }
+
+ private:
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> eig_;
+  double floor_;
+};
 
 // The software impedance law: tau = Kp (q_d - q) - Kd dq + coriolis. Only the spring term goes
 // through the limiter; damping and Coriolis pass through as computed.
