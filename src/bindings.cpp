@@ -254,6 +254,7 @@ PYBIND11_MODULE(_franka, m) {
                                       "A connection to one arm. The constructor, set_control_mode, "
                                       "set_collision_behavior, set_load, stop, recover_from_errors and get_robot_model "
                                       "wait for an answer of the control box and release the GIL while they wait. "
+                                      "set_target_joints releases the GIL while it waits for the arm to come to rest. "
                                       "Call one Robot from one thread at a time")
       .def(py::init([](const std::string& ip, franka::RealtimeConfig realtime_config, double relative_dynamics_factor,
                        const positronic_franka::ControlMode& control_mode, double control_link_timeout_s,
@@ -359,15 +360,17 @@ PYBIND11_MODULE(_franka, m) {
           "FR3 joint limits. Along the move from q0 (from its nearest point within the limits when q0 is outside "
           "them) the arm links stay 0.09 m apart, or as far apart as at its start when that is less, to within "
           "1 mm; returns q (7,)")
-      .def("set_target_joints", &positronic_franka::Robot::set_target_joints,
+      .def("set_target_joints", &positronic_franka::Robot::set_target_joints, releases_gil(),
            py::arg("q_target"), py::arg("deadline_s") = positronic_franka::DEFAULT_MOVE_DEADLINE_S,
-           "Command a joint move to target (7,) and return immediately; poll goal() for the outcome. The guard "
+           "Command a joint move to target (7,); poll goal() for the outcome. The guard "
            "can shorten the target: state().committed_target is the target that the arm moves to. "
-           "Never blocks — waiting inside the library would stop the caller's own loop from clearing "
-           "robot errors, so a reflex mid-move would never be cleared. deadline_s bounds the move: "
+           "deadline_s bounds the move: "
            "the goal ABORTS if the arm has not settled by then; pass your own where reach, gains or "
-           "payload make the default wrong. Under InternalImpedance a move starts a stopped position loop "
-           "only with the arm at rest: while a joint moves faster than 0.005 rad/s, the goal ABORTS at once")
+           "payload make the default wrong. Under InternalImpedance a move that starts a stopped position loop "
+           "first waits for the arm to come to rest: 20 readings in a row with every joint slower than "
+           "0.005 rad/s. It waits at most 1 s, with no move in flight and the GIL released; after that the goal "
+           "ABORTS with the speeds that it read. Every other call returns at once, so a move in flight never "
+           "keeps the caller from clearing robot errors")
       .def("goal", &positronic_franka::Robot::goal,
            "How the move in flight is going, without blocking: Goal(status, reason)")
       .def_property_readonly("relative_dynamics_factor",

@@ -55,6 +55,11 @@ constexpr double SETTLE_VELOCITY_TOLERANCE = 0.05;  // rad/s
 // tick: an acceleration of v / 1 ms, past the 10 rad/s^2 of FR3 when v > 0.01 rad/s. The robot then stops the arm with
 // joint_motion_generator_velocity_discontinuity.
 constexpr double MOTION_START_VELOCITY_TOLERANCE = 0.005;  // rad/s
+// A position loop starts after this many readings in a row, at least 1 ms apart, find every joint slower than
+// MOTION_START_VELOCITY_TOLERANCE: one slow reading can come from an arm that still moves.
+constexpr int START_SLOW_READINGS = 20;
+// The longest wait of a position move from rest for those readings.
+constexpr std::chrono::milliseconds START_REST_WAIT{1000};
 // The stop of the torque loop holds the arm until every joint is slower than MOTION_START_VELOCITY_TOLERANCE, so that
 // a position loop can start next. It gives up after this many ticks (1 kHz), so an arm that never goes quiet still
 // releases the control loop.
@@ -404,10 +409,11 @@ class Robot {
     return Goal{goal_status_, goal_error_};
   }
 
-  // Command a joint move and return immediately. Poll `goal()` for IN_FLIGHT / REACHED / BOUNDED / ABORTED.
+  // Command a joint move. Poll `goal()` for IN_FLIGHT / REACHED / BOUNDED / ABORTED.
   //
   // Starts the control loop if it is not running, then publishes the target to it. Both control
-  // modes report the same way; how the arm gets there is the mode's business.
+  // modes report the same way; how the arm gets there is the mode's business. A move that starts a
+  // position loop first waits up to START_REST_WAIT for rest; every other call returns at once.
   //
   // `deadline_s` bounds the move: it ABORTS if the arm has not settled by then. An argument, not a
   // constant, because reach, gains and payload decide what is reasonable and only the caller knows
@@ -441,10 +447,14 @@ class Robot {
       // Best effort — if the state read itself fails, let the loop report what is wrong.
       std::string robot_errors;
       std::optional<franka::RobotState> preflight;
+      std::optional<std::string> moving;
       try {
         preflight = read_robot_state_();
         if (const auto errors = preflight->current_errors; static_cast<bool>(errors)) {
           robot_errors = static_cast<std::string>(errors);
+        } else if (std::holds_alternative<InternalImpedance>(control_mode_)) {
+          // The robot stops a joint position motion that starts while the arm moves, and the arm then holds a fault.
+          moving = wait_for_rest_(*preflight);
         }
       } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
       }
@@ -452,16 +462,9 @@ class Robot {
         fail_goal_(goal_id, "robot reports an error, recover before commanding a move: " + robot_errors);
         return;
       }
-      // The robot stops a joint position motion that starts while the arm moves, and the arm then holds a fault.
-      if (preflight && std::holds_alternative<InternalImpedance>(control_mode_)) {
-        const double speed = Eigen::Map<const Vector7d>(preflight->dq.data()).cwiseAbs().maxCoeff();
-        if (!(speed < MOTION_START_VELOCITY_TOLERANCE)) {
-          std::ostringstream m;
-          m << "the arm moves at " << speed << " rad/s; a position move starts only at rest, below "
-            << MOTION_START_VELOCITY_TOLERANCE << " rad/s";
-          fail_goal_(goal_id, m.str());
-          return;
-        }
+      if (moving) {
+        fail_goal_(goal_id, *moving);
+        return;
       }
       stop_requested_.store(false);
       // Drop anything a dead loop left queued — no loop consumed it, and this call's own publish
@@ -1303,6 +1306,37 @@ private:
     }
     const franka::RobotState rs = read_robot_state_();
     return Eigen::Map<const Vector7d>(rs.dq.data()).cwiseAbs().maxCoeff() < SETTLE_VELOCITY_TOLERANCE;
+  }
+
+  // Reads the arm into `reading` until START_SLOW_READINGS readings in a row are slower than
+  // MOTION_START_VELOCITY_TOLERANCE. Returns nullopt then, or after START_REST_WAIT the abort reason with the speeds read.
+  std::optional<std::string> wait_for_rest_(franka::RobotState& reading) {
+    const auto started = std::chrono::steady_clock::now();
+    int readings = 0, slow = 0, slow_run = 0, longest_slow_run = 0;
+    double speed = 0.0, lowest = std::numeric_limits<double>::infinity(), highest = 0.0;
+    while (true) {
+      speed = Eigen::Map<const Vector7d>(reading.dq.data()).cwiseAbs().maxCoeff();
+      ++readings;
+      lowest = std::min(lowest, speed);
+      highest = std::max(highest, speed);
+      if (speed < MOTION_START_VELOCITY_TOLERANCE) {
+        ++slow;
+        longest_slow_run = std::max(longest_slow_run, ++slow_run);
+        if (slow_run >= START_SLOW_READINGS) return std::nullopt;
+      } else {
+        slow_run = 0;
+      }
+      if (std::chrono::steady_clock::now() - started >= START_REST_WAIT) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      reading = read_robot_state_();
+    }
+    std::ostringstream m;
+    m << "the arm moves at " << speed << " rad/s; a position move starts only at rest, below "
+      << MOTION_START_VELOCITY_TOLERANCE << " rad/s. In "
+      << std::chrono::duration<double>(START_REST_WAIT).count() << " s of waiting, " << readings
+      << " readings found a top joint speed of " << lowest << " to " << highest << " rad/s; " << slow
+      << " were below " << MOTION_START_VELOCITY_TOLERANCE << " rad/s, at most " << longest_slow_run << " in a row";
+    return m.str();
   }
 
   // Returns whether the running loop is stuck. A stuck loop's move is aborted, so the loop must brake
