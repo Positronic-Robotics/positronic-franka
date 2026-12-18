@@ -5,6 +5,7 @@
 #include <pybind11/operators.h>
 
 #include "arm_model_from.hpp"
+#include "joint_speed_limits_from.hpp"
 #include "robot.hpp"
 
 namespace py = pybind11;
@@ -16,6 +17,9 @@ using releases_gil = py::call_guard<py::gil_scoped_release>;
 
 PYBIND11_MODULE(_franka, m) {
   m.doc() = "Franka robot driver";
+
+  // Not a RuntimeError, which a caller can take for a lost connection.
+  py::register_exception<positronic_franka::ReferenceEnvelopeError>(m, "ReferenceEnvelopeError", PyExc_Exception);
 
   py::enum_<franka::RealtimeConfig>(m, "RealtimeConfig")
       .value("Enforce", franka::RealtimeConfig::kEnforce)
@@ -259,13 +263,18 @@ PYBIND11_MODULE(_franka, m) {
       .def(py::init([](const std::string& ip, franka::RealtimeConfig realtime_config, double relative_dynamics_factor,
                        const positronic_franka::ControlMode& control_mode, double control_link_timeout_s,
                        std::optional<positronic_franka::WorkspaceBounds> workspace_bounds,
-                       bool clip_joint_targets_self_collision, const py::object& arm_model) {
+                       bool clip_joint_targets_self_collision, const py::object& arm_model,
+                       const py::object& joint_speed_limits, double reference_share) {
              std::optional<sk::ArmModel> model;
              if (!arm_model.is_none()) model = positronic_franka::arm_model_from(arm_model);
+             std::optional<sk::JointSpeedLimits> speed_limits;
+             if (!joint_speed_limits.is_none())
+               speed_limits = positronic_franka::joint_speed_limits_from(joint_speed_limits);
              py::gil_scoped_release release;
              return std::make_unique<positronic_franka::Robot>(
                  ip, realtime_config, relative_dynamics_factor, control_mode, control_link_timeout_s,
-                 std::move(workspace_bounds), clip_joint_targets_self_collision, std::move(model));
+                 std::move(workspace_bounds), clip_joint_targets_self_collision, std::move(model),
+                 std::move(speed_limits), reference_share);
            }),
            py::arg("ip"),
            py::arg("realtime_config") = positronic_franka::DEFAULT_REALTIME_CONFIG,
@@ -274,6 +283,8 @@ PYBIND11_MODULE(_franka, m) {
            py::arg("control_link_timeout_s") = positronic_franka::DEFAULT_CONTROL_LINK_TIMEOUT_S,
            py::arg("workspace_bounds") = py::none(),
            py::arg("clip_joint_targets_self_collision") = false, py::arg("arm_model") = py::none(),
+           py::arg("joint_speed_limits") = py::none(),
+           py::arg("reference_share") = positronic_franka::MAX_REFERENCE_SHARE,
            "control_link_timeout_s: a running control loop with no robot state for this long, in seconds, is "
            "stuck: state() reports an error, goal() aborts the move, and a stop raises RuntimeError. Default 10 s. "
            "workspace_bounds: the WorkspaceBounds at the start, or None, the default, for no bounds. Bounds need "
@@ -283,7 +294,12 @@ PYBIND11_MODULE(_franka, m) {
            "clip_joint_targets_self_collision: stop each joint move of set_target_joints before two arm links come "
            "closer than 0.09 m, or closer than at the start of the move when that is less, as "
            "inverse_kinematics_with_limits does; such a move ends BOUNDED. False, the default, checks no self pair "
-           "on a joint target. With bounds, set_target_joints stops each joint move at the sides of the box too")
+           "on a joint target. With bounds, set_target_joints stops each joint move at the sides of the box too. "
+           "joint_speed_limits: the maker's FR3 joint speed curve, a shared_kinematics.JointSpeedLimits "
+           "(shared_kinematics.arm_table('fr3').joint_speed.limits()). The first SoftwareImpedance mode checks once "
+           "that a reference at reference_share of the robot's curve fits that curve: the curve the robot reports "
+           "with libfranka 0.21, else the curve of the libfranka header on these numbers. None, the default, checks "
+           "nothing. reference_share: above 0 and at most 0.8, the default")
       .def("set_workspace_bounds", &positronic_franka::Robot::set_workspace_bounds, py::arg("bounds"),
            "Set the WorkspaceBounds, or None for no bounds, and start a new guard report in the state. Only at "
            "rest: raises RuntimeError while a move is in flight or the arm moves")
@@ -295,7 +311,9 @@ PYBIND11_MODULE(_franka, m) {
            "gains-only SoftwareImpedance change reaches the running torque loop without interrupting "
            "motion; any other change stops the control loop and the next motion command starts the "
            "matching one. A stop of the torque loop holds the arm until it is at rest, for at most 3 s. "
-           "Raises RuntimeError when it must stop a loop that gets no robot state any more")
+           "Raises RuntimeError when it must stop a loop that gets no robot state any more. Raises "
+           "ReferenceEnvelopeError, with the mode in force unchanged, when the torque loop reference does not fit the "
+           "joint speed curve of the robot (see joint_speed_limits)")
       .def_property_readonly("control_mode", &positronic_franka::Robot::control_mode,
                              "Active control mode (InternalImpedance | SoftwareImpedance)")
       .def("state", &positronic_franka::Robot::state,
