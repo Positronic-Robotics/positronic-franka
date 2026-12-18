@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -162,6 +163,9 @@ constexpr const char* MOTION_START_REFLEX =
     "libfranka: Move command aborted: motion aborted by reflex! "
     "[\"joint_motion_generator_velocity_discontinuity\", \"joint_motion_generator_acceleration_discontinuity\"]";
 
+// The text of libfranka's exception when a read gets no state from the robot.
+constexpr const char* LOST_READ = "libfranka: UDP receive: Timeout";
+
 // The one link every fake Robot uses. A test pauses it to stand for a control call stuck in libfranka.
 class Link {
  public:
@@ -171,6 +175,7 @@ class Link {
     state_ = RobotState{};
     paused_ = false;
     drift_ = {};
+    reads_before_failure_.reset();
     by_hand_ = false;
     ticks_left_ = 0;
     control_returns_ = 0;
@@ -221,8 +226,17 @@ class Link {
     std::lock_guard<std::mutex> lk(mutex_);
     drift_ = step;
   }
+  // After `reads` more reads, each readOnce throws LOST_READ, as a lost link does, until the next reset.
+  void fail_reads_after(int reads) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    reads_before_failure_ = reads;
+  }
   RobotState read_once() {
     std::lock_guard<std::mutex> lk(mutex_);
+    if (reads_before_failure_) {
+      if (*reads_before_failure_ == 0) throw std::runtime_error(LOST_READ);
+      --*reads_before_failure_;
+    }
     const RobotState read = state_;
     for (size_t i = 0; i < 7; ++i) state_.q[i] += drift_[i];
     follow_kinematics_();
@@ -422,6 +436,7 @@ class Link {
   RobotState state_;
   bool paused_ = false;
   std::array<double, 7> drift_{};
+  std::optional<int> reads_before_failure_;
   bool by_hand_ = false;
   int ticks_left_ = 0;
   bool in_control_ = false;

@@ -309,17 +309,94 @@ void an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once() {
   robot.stop();
 }
 
-// A position move while the arm still moves, here by hand, starts no position loop: the move aborts and says why, and
-// the robot takes no reflex.
+// The stop of the torque loop can read every joint below the rest tolerance on one tick while the arm still moves, for
+// example at the turn of a swing. The arm then moves at 0.006 rad/s for 200 ms and comes to rest. The position move
+// that follows takes its target, and the robot takes no reflex.
+void a_position_move_is_taken_after_a_torque_stop_that_reads_the_arm_slow_for_one_tick() {
+  link().reset();
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, SoftwareImpedance{}, 10.0);
+  const Vector7d start = current_q(robot);
+  robot.set_target_joints(start);
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the torque loop holds the arm");
+  link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  link().tick_by_hand();
+  std::thread switches([&] { robot.set_control_mode(InternalImpedance{}); });
+  std::this_thread::sleep_for(milliseconds(100));
+  link().tick(20);
+  link().guide({0.0, 0.002, 0.0, 0.0, 0.0, 0.0, 0.0});
+  link().tick(1);
+  link().guide({0.0, 0.006, 0.0, 0.0, 0.0, 0.0, 0.0});
+  link().tick_freely();
+  std::thread comes_to_rest([] {
+    std::this_thread::sleep_for(milliseconds(200));
+    link().guide({});
+  });
+  switches.join();
+  robot.set_target_joints(offset_on_joint_1(start, 0.05));
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  comes_to_rest.join();
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
+  check(goal.status == GoalStatus::REACHED, "the position move ends short: " + goal.reason);
+  robot.stop();
+}
+
+// The torque loop ends with the arm at rest. The arm then moves at 0.006 rad/s for 200 ms, for example as the robot
+// takes over the hold, and comes to rest. The position move that follows takes its target.
+void a_position_move_is_taken_when_the_arm_moves_after_the_torque_loop_ended() {
+  link().reset();
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, SoftwareImpedance{}, 10.0);
+  const Vector7d start = current_q(robot);
+  robot.set_target_joints(start);
+  check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the torque loop holds the arm");
+  robot.set_control_mode(InternalImpedance{});
+  link().guide({0.0, 0.006, 0.0, 0.0, 0.0, 0.0, 0.0});
+  std::thread comes_to_rest([] {
+    std::this_thread::sleep_for(milliseconds(200));
+    link().guide({});
+  });
+  robot.set_target_joints(offset_on_joint_1(start, 0.05));
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  comes_to_rest.join();
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
+  check(goal.status == GoalStatus::REACHED, "the position move ends short: " + goal.reason);
+  robot.stop();
+}
+
+// A position move while the arm still moves, here by hand, starts no position loop: after the wait for rest the move
+// aborts, says why and gives the speeds that it read, and the robot takes no reflex.
 void a_position_move_while_the_arm_moves_aborts_with_no_reflex() {
   Robot robot = make_robot();
   link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  std::thread slows([] {
+    std::this_thread::sleep_for(milliseconds(200));
+    link().guide({0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0});
+  });
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.05));
   check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  slows.join();
   const auto goal = robot.goal();
   check(link().motion_start_reflexes() == 0, "the position loop started while the arm moved: " + goal.reason);
   check(goal.status == GoalStatus::ABORTED && contains(goal.reason, "at rest"),
         "the move does not say that the arm must be at rest: " + goal.reason);
+  check(contains(goal.reason, "0.03") && contains(goal.reason, "0.02"),
+        "the move does not give the speeds that it read during the wait: " + goal.reason);
+  link().guide({});
+}
+
+// A read that fails while a position move waits for rest aborts the move with the failure: the arm can still move.
+void a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move() {
+  Robot robot = make_robot();
+  link().guide({0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0});
+  const Vector7d target = offset_on_joint_1(current_q(robot), 0.05);
+  link().fail_reads_after(3);
+  robot.set_target_joints(target);
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }), "the position move ends");
+  const auto goal = robot.goal();
+  check(link().motion_start_reflexes() == 0, "the position loop started after a failed read: " + goal.reason);
+  check(goal.status == GoalStatus::ABORTED && contains(goal.reason, franka::fake::LOST_READ),
+        "the move does not give the failed read: " + goal.reason);
   link().guide({});
 }
 
@@ -1420,8 +1497,14 @@ int main() {
        after_the_torque_loop_the_position_loop_starts_only_with_the_arm_at_rest},
       {"an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once",
        an_arm_slower_than_the_rest_tolerance_gets_the_position_loop_at_once},
+      {"a_position_move_is_taken_after_a_torque_stop_that_reads_the_arm_slow_for_one_tick",
+       a_position_move_is_taken_after_a_torque_stop_that_reads_the_arm_slow_for_one_tick},
+      {"a_position_move_is_taken_when_the_arm_moves_after_the_torque_loop_ended",
+       a_position_move_is_taken_when_the_arm_moves_after_the_torque_loop_ended},
       {"a_position_move_while_the_arm_moves_aborts_with_no_reflex",
        a_position_move_while_the_arm_moves_aborts_with_no_reflex},
+      {"a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move",
+       a_read_that_fails_while_a_position_move_waits_for_rest_aborts_the_move},
       {"the_position_loop_runs_under_the_libfranka_rate_limiter",
        the_position_loop_runs_under_the_libfranka_rate_limiter},
       {"a_state_read_carries_the_mode_of_the_arm", a_state_read_carries_the_mode_of_the_arm},

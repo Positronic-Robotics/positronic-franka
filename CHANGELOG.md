@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.12.19] - 2026-12-18
+
+### Fixed
+- A position move that starts a position loop (`InternalImpedance`) waits for the arm to come to rest. The loop starts
+  when 20 readings in a row, at least 1 ms apart, find every joint slower than 0.005 rad/s. Before, one reading
+  decided. The stop of a torque loop could end on one slow tick while the arm still moved, and the move back after an
+  episode then aborted with "a position move starts only at rest". An arm that still moves after 1 s aborts the move
+  as before, and the reason now gives the speeds that the wait read. A read that fails during the wait aborts the move
+  with the failure.
+- **Behaviour.** At the start of a position loop, `set_target_joints` can block for up to 1 s while the arm moves. It
+  releases the GIL while it waits, and no move is in flight then. Every other call returns at once.
+
 ## [0.12.18] - 2026-12-17
 
 ### Changed
