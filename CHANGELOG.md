@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+- `Robot(joint_speed_limits=, reference_share=)`. `joint_speed_limits` is the maker's FR3 joint speed curve, a
+  `shared_kinematics.JointSpeedLimits` (`shared_kinematics.arm_table('fr3').joint_speed.limits()`).
+  `reference_share` is above 0 and at most 0.8, the default. A share above 0.8 raises `ValueError`.
+- With `joint_speed_limits`, the first `SoftwareImpedance` mode of a `Robot` checks one time that a torque loop
+  reference at `reference_share` of the robot's joint speed curve fits that curve. The curve is the curve that the
+  robot reports in its robot model with libfranka 0.21. With libfranka 0.15, or a robot model with no curve, it is the
+  curve of the libfranka header on the numbers of `joint_speed_limits`. The check runs with no control loop.
+- `ReferenceEnvelopeError`: the mode does not start when the check fails, and the mode in force stays. The error names
+  the joint and the ratio. It is not a `RuntimeError`.
+- The package builds on shared-kinematics 0.1.10.
+
 ## [0.12.19] - 2026-12-18
 
 ### Fixed

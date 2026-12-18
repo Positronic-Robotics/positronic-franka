@@ -5,7 +5,7 @@
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 // A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
 // The Robot constructor raises the calling thread to the top SCHED_FIFO priority where the process may, as libfranka
-// 0.21 does with kIgnore.
+// 0.21 does with kIgnore. The robot model holds the joint speed curve of the shared kinematics FR3 table by default.
 
 #include <array>
 #include <atomic>
@@ -27,6 +27,9 @@
 #include <time.h>
 
 #include <Eigen/Geometry>
+
+#include "../../fr3_robot_model.hpp"
+#include "fr3_speed_limits.hpp"
 
 namespace franka {
 
@@ -185,7 +188,24 @@ class Link {
     motion_start_reflexes_ = 0;
     position_loop_limits_rate_ = false;
     control_call_scheduling_ = {SCHED_OTHER, 0};
+    speed_curve_ = fr3_speed_limits();
+    robot_model_reads_ = 0;
     cv_.notify_all();
+  }
+  // From now on the robot model holds `curve`, or with none no joint speed curve, as a system before 5.9.0 gives.
+  void report_speed_curve(const std::optional<shared_kinematics::JointSpeedLimits>& curve) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    speed_curve_ = curve;
+  }
+  // The URDF of the robot model.
+  std::string robot_model() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++robot_model_reads_;
+    return fr3_robot_model(speed_curve_);
+  }
+  int robot_model_reads() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return robot_model_reads_;
   }
   // Puts the joints at `q` at rest with no control call, as where the arm stands when the link opens.
   void place(const std::array<double, 7>& q) {
@@ -449,6 +469,8 @@ class Link {
   int motion_start_reflexes_ = 0;
   bool position_loop_limits_rate_ = false;
   std::pair<int, int> control_call_scheduling_{SCHED_OTHER, 0};
+  std::optional<shared_kinematics::JointSpeedLimits> speed_curve_ = fr3_speed_limits();
+  int robot_model_reads_ = 0;
 };
 
 inline Link& link() {
@@ -481,7 +503,7 @@ class Robot {
                             const std::array<double, 7>&, const std::array<double, 6>&, const std::array<double, 6>&,
                             const std::array<double, 6>&, const std::array<double, 6>&) {}
   void setLoad(double, const std::array<double, 3>&, const std::array<double, 9>&) {}
-  std::string getRobotModel() { return "<robot></robot>"; }
+  std::string getRobotModel() { return fake::link().robot_model(); }
 };
 
 }  // namespace franka

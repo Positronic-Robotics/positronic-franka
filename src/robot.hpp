@@ -30,11 +30,13 @@
 #include <Eigen/Geometry>
 
 #include "control_loop_watch.hpp"
+#include "franka_speed_curve.hpp"
 #include "impedance_law.hpp"
 #include "pose_ik.hpp"
 #include "trajectory_generator.hpp"
 #include "arm_guards.hpp"
 #include "plan_check.hpp"
+#include "reference_envelope.hpp"
 #include "thread_scheduling.hpp"
 #include "workspace_bounds.hpp"
 
@@ -298,9 +300,13 @@ class Robot {
                  double control_link_timeout_s = DEFAULT_CONTROL_LINK_TIMEOUT_S,
                  std::optional<WorkspaceBounds> workspace_bounds = std::nullopt,
                  bool clip_joint_targets_self_collision = false,
-                 std::optional<sk::ArmModel> arm_model = std::nullopt)
+                 std::optional<sk::ArmModel> arm_model = std::nullopt,
+                 std::optional<sk::JointSpeedLimits> joint_speed_limits = std::nullopt,
+                 double reference_share = MAX_REFERENCE_SHARE)
       : loop_watch_(control_link_timeout_(control_link_timeout_s)),
         control_link_lost_(control_link_lost_message_(control_link_timeout_s)),
+        joint_speed_limits_(checked_joint_speed_limits_(std::move(joint_speed_limits))),
+        reference_share_(checked_reference_share(reference_share)),
         robot_(connect_(ip, realtime_config)),
         relative_dynamics_factor_(std::clamp(relative_dynamics_factor, 0.0001, 1.0)),
         clip_joint_targets_self_collision_(clip_joint_targets_self_collision),
@@ -1389,9 +1395,13 @@ private:
     return {robot_->readOnce(), std::nullopt};
   }
 
-  // Declared before robot_, so a bad timeout raises before the connection opens.
+  // Declared before robot_, so a bad timeout, speed limit or share raises before the connection opens.
   ControlLoopWatch loop_watch_;
   const std::string control_link_lost_;
+  // The maker's joint speed curve of the FR3 (shared_kinematics fr3.json); none checks no reference envelope.
+  const std::optional<sk::JointSpeedLimits> joint_speed_limits_;
+  // The share of the robot's joint speed curve that the torque loop reference keeps to.
+  const double reference_share_;
   std::unique_ptr<franka::Robot> robot_;
   std::unique_ptr<franka::Model> model_;
   std::thread control_thread_;
@@ -1445,6 +1455,30 @@ private:
   // A gains-only SoftwareImpedance change, picked up by the running torque loop mid-session.
   SoftwareImpedance new_gains_;
   std::atomic<bool> has_new_gains_{false};
+  // The speed cap and the range brake of the torque loop reference that passed the check against the robot's curve.
+  std::optional<sk::RateLimits> reference_envelope_;
+
+  static std::optional<sk::JointSpeedLimits> checked_joint_speed_limits_(std::optional<sk::JointSpeedLimits> limits) {
+    if (limits) limits->check(7);
+    return limits;
+  }
+
+  // Checks the reference envelope once per Robot, with no control loop running. The curve is the robot's own where it
+  // reports one; else the header curve of the linked libfranka, on the numbers of joint_speed_limits_.
+  void check_reference_envelope_() {
+    if (!joint_speed_limits_ || reference_envelope_) return;
+    const Eigen::VectorXd& lower = arm_model_.chain.lower_limits();
+    const Eigen::VectorXd& upper = arm_model_.chain.upper_limits();
+    if (const std::optional<sk::JointSpeedLimits> robot = robot_speed_limits(*robot_)) {
+      const auto curve = [&robot](const Eigen::VectorXd& q, Eigen::VectorXd& down, Eigen::VectorXd& up) {
+        sk::speed_limits_at(*robot, q, down, up);
+      };
+      reference_envelope_ = checked_reference_envelope(*robot, lower, upper, curve, reference_share_);
+    } else {
+      reference_envelope_ =
+          checked_reference_envelope(*joint_speed_limits_, lower, upper, header_speed_curve, reference_share_);
+    }
+  }
 
   // The unconditional half of set_control_mode; the constructor uses it to force-apply the initial mode.
   void apply_control_mode_(const ControlMode& mode) {
@@ -1453,6 +1487,7 @@ private:
     const bool gains_handoff = std::holds_alternative<SoftwareImpedance>(mode) &&
                                std::holds_alternative<SoftwareImpedance>(control_mode_);
     if (!gains_handoff) stop_control_loop_();
+    if (std::holds_alternative<SoftwareImpedance>(mode)) check_reference_envelope_();
     control_mode_ = mode;
     if (const auto* internal = std::get_if<InternalImpedance>(&control_mode_)) {
       robot_->setJointImpedance(internal->k_theta);

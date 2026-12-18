@@ -107,6 +107,25 @@ jobs:
             tests/test_workspace_bounds.cpp -o test_workspace_bounds
           ./test_workspace_bounds
 
+  reference-envelope:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Eigen
+        run: .github/scripts/install-eigen.sh
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      # The check takes the curve as a function, so this test runs on curves of the shared kinematics core without
+      # libfranka.
+      - name: Run the reference envelope tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I src -I shared-kinematics/include -I shared-kinematics/tests \
+            -isystem /usr/include/eigen3 tests/test_reference_envelope.cpp -o test_reference_envelope
+          ./test_reference_envelope
+
   arm-model:
     runs-on: ubuntu-latest
     steps:
@@ -124,13 +143,12 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      # The test reads models that the shared-kinematics package builds. 0.1.5 is the last package before
-      # shared_kinematics.ref, which adds Guard::check_values and the Guard calls that take a Scratch, with no change to
-      # the Python binding.
+      # The tests read models and joint speed limits that the shared-kinematics package of shared_kinematics.ref
+      # builds.
       - name: Install the shared-kinematics package
         run: |
           uv venv --python 3.11
-          uv pip install --python .venv/bin/python shared-kinematics==0.1.5
+          uv pip install --python .venv/bin/python shared-kinematics==0.1.10
 
       # The test embeds the Python of the venv and needs no libfranka.
       - name: Run the arm model tests
@@ -144,6 +162,19 @@ jobs:
             tests/test_arm_model_from.cpp -o test_arm_model_from -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
           PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
             PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_arm_model_from fr3.urdf
+
+      - name: Run the joint speed limits tests
+        run: |
+          py=.venv/bin/python
+          include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
+          libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden -I src -I shared-kinematics/include \
+            -I shared-kinematics/tests -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
+            tests/test_joint_speed_limits_from.cpp -o test_joint_speed_limits_from -L"$libdir" -lpython"$version" \
+            -Wl,-rpath,"$libdir"
+          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_joint_speed_limits_from
 
   bindings-gil:
     runs-on: ubuntu-latest
@@ -177,12 +208,14 @@ jobs:
           include=$($py -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
           libdir=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           version=$($py -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
-          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -fvisibility=hidden -I tests/fake_franka -I src \
-            -I shared-kinematics/include -I external/ruckig/include \
-            -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
-            tests/test_bindings_gil.cpp *.o -o test_bindings_gil -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
-          PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
-            PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') ./test_bindings_gil
+          for test in test_bindings_gil test_bindings_reference_envelope; do
+            g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -fvisibility=hidden -I tests/fake_franka -I src \
+              -I shared-kinematics/include -I shared-kinematics/tests -I external/ruckig/include \
+              -isystem external/pybind11/include -isystem "$include" -isystem /usr/include/eigen3 \
+              "tests/$test.cpp" *.o -o "$test" -L"$libdir" -lpython"$version" -Wl,-rpath,"$libdir"
+            PYTHONHOME=$($py -c 'import sys; print(sys.base_prefix)') \
+              PYTHONPATH=$($py -c 'import site; print(site.getsitepackages()[0])') "./$test"
+          done
 
   plan-check:
     runs-on: ubuntu-latest
@@ -231,10 +264,19 @@ jobs:
             g++ -std=c++20 -O2 -I external/ruckig/include -c "$f" -o "$(basename "$f" .cpp).o"
           done
           g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
-            -I external/ruckig/include \
+            -I shared-kinematics/tests -I external/ruckig/include \
             -isystem /usr/include/eigen3 \
             tests/test_robot_control_link.cpp *.o -o test_robot_control_link
           ./test_robot_control_link
+
+      # The fake robot model reports a joint speed curve as libfranka 0.21 reads it, or none.
+      - name: Run the robot reference envelope tests
+        run: |
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I shared-kinematics/tests -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_robot_reference_envelope.cpp *.o -o test_robot_reference_envelope
+          ./test_robot_reference_envelope
 
       # Once with realtime priority refused, then at an RLIMIT_RTPRIO of 80, as a unit that allows only the control
       # thread its priority, and of 99, where the fake libfranka raises the thread that builds the Robot. prlimit sets
@@ -242,7 +284,7 @@ jobs:
       - name: Run the thread scheduling tests
         run: |
           g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
-            -I external/ruckig/include \
+            -I shared-kinematics/tests -I external/ruckig/include \
             -isystem /usr/include/eigen3 \
             tests/test_thread_scheduling.cpp *.o -o test_thread_scheduling
           ./test_thread_scheduling refused
@@ -327,3 +369,15 @@ jobs:
           extension=$(.venv/bin/python -c 'import positronic_franka._franka as m; print(m.__file__)')
           ldd "$extension" | grep libfranka
           ldd "$extension" | grep -q "libfranka.so.${version%.*} => $LIBFRANKA_PREFIX/lib/"
+
+      - name: Fetch the shared kinematics core
+        run: .github/scripts/fetch-shared-kinematics.sh
+
+      # The curve of the libfranka header, deprecated in 0.21, and the curve that libfranka 0.21 reads from a robot
+      # model, against the FR3 table of the shared kinematics core.
+      - name: Run the libfranka joint speed curve tests
+        run: |
+          "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -I src -I shared-kinematics/include \
+            -I shared-kinematics/tests -isystem "$LIBFRANKA_PREFIX/include" -isystem /usr/include/eigen3 \
+            tests/test_franka_speed_curve.cpp -o test_franka_speed_curve -L"$LIBFRANKA_PREFIX/lib" -lfranka
+          ./test_franka_speed_curve
