@@ -14,6 +14,11 @@
   the joint and the ratio. It is not a `RuntimeError`.
 - The package builds on shared-kinematics 0.1.11, which adds `wait_for_rest`.
 
+### Changed
+- The wait for rest before a position loop runs on `wait_for_rest` of shared-kinematics, with the same rule: 20
+  readings in a row, at least 1 ms apart, with every joint slower than 0.005 rad/s, for at most 1 s. The abort reason
+  is the same. A reading with a joint speed that is not finite now counts as a reading of an arm that moves.
+
 ## [0.12.19] - 2026-12-18
 
 ### Fixed
