@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- The position loop and the torque loop write a second line to stderr after their error line when a libfranka
+  `ControlException` ends them: `Joint control thread record: ...` or `Torque control thread record: ...`. The line
+  sums up the record of the last ticks that libfranka keeps with the exception: its span in robot time, the longest
+  gap, the least command success rate, the joints at the last tick, and the peaks of the joint torque, the external
+  joint torque, the external force and the commanded joint acceleration, each with its joint and its robot time.
+  Before, the loops dropped the record. The commands, the paths, the limits and the timing of the arm do not change.
+
 ## [0.12.21] - 2026-12-19
 
 ### Changed

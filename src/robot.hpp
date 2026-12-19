@@ -29,6 +29,7 @@
 #include <Eigen/Geometry>
 #include <shared_kinematics/rest.hpp>
 
+#include "control_exception_record.hpp"
 #include "control_loop_watch.hpp"
 #include "control_modes.hpp"
 #include "franka_speed_curve.hpp"
@@ -633,7 +634,7 @@ private:
         franka::ControllerMode::kJointImpedance, true /* limit_rate */, 100.0 /* cutoff_frequency */);
     } catch (const std::exception& e) {
       // Printed as well as reported: a streamed target arms no goal, so this is its only record.
-      std::cerr << "Joint control thread error: " << e.what() << std::endl;
+      print_control_thread_error("Joint", e);
       thread_error = e.what();
     }
     finish_control_thread_(std::move(thread_error));
@@ -811,7 +812,7 @@ private:
         true /* limit_rate */, 100.0 /* cutoff_frequency */);
     } catch (const std::exception& e) {
       // Printed as well as reported: a streamed target arms no goal, so this is its only record.
-      std::cerr << "Torque control thread error: " << e.what() << std::endl;
+      print_control_thread_error("Torque", e);
       thread_error = e.what();
     }
     finish_control_thread_(std::move(thread_error));

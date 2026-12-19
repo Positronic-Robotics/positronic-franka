@@ -4,9 +4,11 @@
 // joint model with no dynamics, and a test can pause it inside the call, as a lost link does, or tick it by hand.
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 // A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
+// A test can end a running control call with a reflex, as a ControlException with the record of its last ticks.
 // The Robot constructor raises the calling thread to the top SCHED_FIFO priority where the process may, as libfranka
 // 0.21 does with kIgnore. The robot model holds the joint speed curve of the shared kinematics FR3 table by default.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -43,6 +46,7 @@ class Duration {
   Duration() = default;
   explicit Duration(std::uint64_t milliseconds) : ms_(milliseconds) {}
   double toSec() const { return static_cast<double>(ms_) / 1000.0; }
+  std::uint64_t toMSec() const { return ms_; }
   Duration& operator+=(const Duration& d) {
     ms_ += d.ms_;
     return *this;
@@ -65,12 +69,15 @@ struct RobotState {
   std::array<double, 7> q{0.0, -0.8, 0.0, -2.3, 0.0, 1.6, 0.8};
   std::array<double, 7> dq{};
   std::array<double, 7> q_d{0.0, -0.8, 0.0, -2.3, 0.0, 1.6, 0.8};
+  std::array<double, 7> ddq_d{};
   std::array<double, 7> tau_J{};
   std::array<double, 7> tau_J_d{};
+  std::array<double, 7> tau_ext_hat_filtered{};
   std::array<double, 16> O_T_EE{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::array<double, 16> F_T_EE{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::array<double, 6> K_F_ext_hat_K{};
   Duration time;
+  double control_command_success_rate = 0.0;
   Errors current_errors;
   RobotMode robot_mode = RobotMode::kIdle;
 };
@@ -87,6 +94,28 @@ struct JointPositions : Finishable {
 struct Torques : Finishable {
   Torques(const std::array<double, 7>& torques) : tau_J(torques) {}
   std::array<double, 7> tau_J{};
+};
+
+// The commands of a tick, as libfranka logs them; the fake fills the one of its call.
+struct RobotCommand {
+  JointPositions joint_positions{std::array<double, 7>{}};
+  Torques torques{std::array<double, 7>{}};
+};
+
+// The command of a tick and the robot state of the next tick.
+struct Record {
+  RobotState state;
+  RobotCommand command;
+};
+
+struct Exception : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct ControlException : Exception {
+  explicit ControlException(const std::string& what, std::vector<Record> record = {})
+      : Exception(what), log(std::move(record)) {}
+  const std::vector<Record> log;
 };
 
 namespace fake {
@@ -169,6 +198,9 @@ constexpr const char* MOTION_START_REFLEX =
 // The text of libfranka's exception when a read gets no state from the robot.
 constexpr const char* LOST_READ = "libfranka: UDP receive: Timeout";
 
+// The ticks that libfranka keeps in the record of a ControlException, at its default log size.
+constexpr std::size_t RECORD_TICKS = 50;
+
 // The one link every fake Robot uses. A test pauses it to stand for a control call stuck in libfranka.
 class Link {
  public:
@@ -190,6 +222,9 @@ class Link {
     control_call_scheduling_ = {SCHED_OTHER, 0};
     speed_curve_ = fr3_speed_limits();
     robot_model_reads_ = 0;
+    reflex_after_ticks_.reset();
+    reflex_reason_.clear();
+    recorded_ticks_ = 0;
     cv_.notify_all();
   }
   // From now on the robot model holds `curve`, or with none no joint speed curve, as a system before 5.9.0 gives.
@@ -234,6 +269,21 @@ class Link {
   void set_mode(RobotMode mode) {
     std::lock_guard<std::mutex> lk(mutex_);
     state_.robot_mode = mode;
+  }
+  // From now on each state reads these measured and external joint torques and this external wrench.
+  void load(const std::array<double, 7>& tau_J, const std::array<double, 7>& tau_ext,
+            const std::array<double, 6>& wrench) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    state_.tau_J = tau_J;
+    state_.tau_ext_hat_filtered = tau_ext;
+    state_.K_F_ext_hat_K = wrench;
+  }
+  // After `ticks` more ticks, the control call ends with a ControlException of `reason` and the record of its last
+  // RECORD_TICKS ticks, and the arm in Reflex, as a reflex during a motion does.
+  void reflex_after(int ticks, const std::string& reason) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    reflex_after_ticks_ = ticks;
+    reflex_reason_ = reason;
   }
   // Moves the joints at `dq` with no control call, as a hand guiding the arm does.
   void guide(const std::array<double, 7>& dq) {
@@ -391,16 +441,20 @@ class Link {
       const Command cmd = callback(tick, period);
       const double took_s = thread_cpu_seconds_() - started_s;
       bool by_hand = false;
+      std::optional<ControlException> reflex;
       {
         std::lock_guard<std::mutex> lk(mutex_);
         if (timing_) callback_cpu_s_.push_back(took_s);
         apply_(cmd);
         state_.time += Duration(1);
+        record_(cmd);
         by_hand = by_hand_;
         if (by_hand && granted) --ticks_left_;
         in_callback_ = false;
+        if (reflex_after_ticks_ && --*reflex_after_ticks_ <= 0) reflex.emplace(end_with_reflex_());
       }
       cv_.notify_all();
+      if (reflex) throw *reflex;
       if (cmd.motion_finished) break;
       period = Duration(1);
       if (!by_hand) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -410,21 +464,23 @@ class Link {
   }
 
  private:
-  // Marks the control call for tick(), and puts the arm in Move for the call and in Idle after it, also when the
-  // callback throws.
+  // Marks the control call for tick(), starts its record, and puts the arm in Move for the call and in Idle after it,
+  // also when the callback throws. A reflex leaves the arm in Reflex.
   class InControl {
    public:
     explicit InControl(Link& link) : link_(link) {
       std::lock_guard<std::mutex> lk(link_.mutex_);
       link_.in_control_ = true;
       link_.state_.robot_mode = RobotMode::kMove;
+      link_.state_.control_command_success_rate = 1.0;
+      link_.recorded_ticks_ = 0;
     }
     ~InControl() {
       {
         std::lock_guard<std::mutex> lk(link_.mutex_);
         link_.in_control_ = false;
         link_.in_callback_ = false;
-        link_.state_.robot_mode = RobotMode::kIdle;
+        if (link_.state_.robot_mode == RobotMode::kMove) link_.state_.robot_mode = RobotMode::kIdle;
       }
       link_.cv_.notify_all();
     }
@@ -444,6 +500,30 @@ class Link {
     if (kinematics() == Kinematics::kFr3) state_.O_T_EE = fr3_flange(state_.q).pose;
   }
   void apply_(const Torques&) {}
+  // Keeps the command of a tick and the state after it in the record, which holds the last RECORD_TICKS ticks.
+  template <typename Command>
+  void record_(const Command& cmd) {
+    Record& row = record_rows_[recorded_ticks_ % RECORD_TICKS];
+    row.state = state_;
+    if constexpr (std::is_same_v<Command, JointPositions>) {
+      row.command.joint_positions = cmd;
+    } else {
+      row.command.torques = cmd;
+    }
+    ++recorded_ticks_;
+  }
+  // The exception of a reflex, with the record oldest first. libfranka gives the last tick a success rate of 0.
+  ControlException end_with_reflex_() {
+    const std::size_t rows = std::min(recorded_ticks_, RECORD_TICKS);
+    std::vector<Record> rows_in_order;
+    for (std::size_t k = recorded_ticks_ - rows; k < recorded_ticks_; ++k)
+      rows_in_order.push_back(record_rows_[k % RECORD_TICKS]);
+    rows_in_order.back().state.control_command_success_rate = 0.0;
+    reflex_after_ticks_.reset();
+    recorded_ticks_ = 0;
+    state_.robot_mode = RobotMode::kReflex;
+    return ControlException(reflex_reason_, std::move(rows_in_order));
+  }
   // The processor time of the calling thread, so that a wait for the CPU on a busy machine does not count.
   static double thread_cpu_seconds_() {
     timespec t{};
@@ -471,6 +551,10 @@ class Link {
   std::pair<int, int> control_call_scheduling_{SCHED_OTHER, 0};
   std::optional<shared_kinematics::JointSpeedLimits> speed_curve_ = fr3_speed_limits();
   int robot_model_reads_ = 0;
+  std::optional<int> reflex_after_ticks_;
+  std::string reflex_reason_;
+  std::array<Record, RECORD_TICKS> record_rows_{};
+  std::size_t recorded_ticks_ = 0;
 };
 
 inline Link& link() {
