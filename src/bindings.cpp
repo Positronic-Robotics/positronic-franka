@@ -412,7 +412,8 @@ PYBIND11_MODULE(_franka, m) {
            "q_from (7,) at rest to target (7,), or to the goal range for a target past it, at 1 kHz: its "
            "max_reference_speed, and near a joint limit its range brake. The mode need not be in force. Before the "
            "first SoftwareImpedance mode checks the robot curve, it takes the curve of joint_speed_limits. Infinity "
-           "past 60 s")
+           "past 60 s. It does not count max_tool_point_speed, so under a tool-point cap the reference can take "
+           "longer, and a caller adds the time of that cap")
       .def_property_readonly("relative_dynamics_factor",
                              &positronic_franka::Robot::relative_dynamics_factor,
                              "Fixed factor scaling max vel/acc/jerk for Ruckig (0.05..1.0)")

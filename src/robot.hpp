@@ -266,7 +266,8 @@ class Robot {
 
   // The time, s, in which the torque loop of `mode` moves its reference from q_from at rest to target, or to the goal
   // range for a target past it, at 1 kHz; infinity past 60 s. Before the first SoftwareImpedance mode checks the robot
-  // curve, it takes the curve of joint_speed_limits.
+  // curve, it takes the curve of joint_speed_limits. It counts max_reference_speed and the range brake, not
+  // max_tool_point_speed, so under a tool-point cap the reference can take longer: a caller adds that cap's time.
   double reference_travel_s(const Vector7d& q_from, const Vector7d& target, const SoftwareImpedance& mode) const {
     // The control period, s, and the longest travel it counts, s.
     constexpr double travel_dt = 1e-3;
