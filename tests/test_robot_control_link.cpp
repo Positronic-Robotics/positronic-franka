@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -396,6 +397,112 @@ void a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left() {
   link().set_mode(franka::RobotMode::kReflex);
   robot.recover_from_errors();
   check(robot.state().robot_mode == franka::RobotMode::kIdle, "a recovered arm reads Idle");
+}
+
+// The text of libfranka's exception at a reflex during a move, as a rig logs it.
+constexpr const char* REFLEX_DURING_A_MOVE =
+    "libfranka: Move command aborted: motion aborted by reflex! [\"cartesian_reflex\", "
+    "\"joint_motion_generator_velocity_discontinuity\", \"tau_J_range_violation\"]";
+
+// What the Robot writes to std::cerr while this lives.
+class CapturedErrors {
+ public:
+  CapturedErrors() : old_(std::cerr.rdbuf(text_.rdbuf())) {}
+  ~CapturedErrors() { std::cerr.rdbuf(old_); }
+  std::string text() const { return text_.str(); }
+
+ private:
+  std::ostringstream text_;
+  std::streambuf* old_;
+};
+
+franka::Record a_record_tick(std::uint64_t ms, double rate) {
+  franka::Record row;
+  row.state.time = franka::Duration(ms);
+  row.state.control_command_success_rate = rate;
+  return row;
+}
+
+void the_record_summary_gives_the_span_the_last_joints_and_each_peak_with_its_joint_and_time() {
+  check(positronic_franka::control_record_summary(std::vector<franka::Record>{}).empty(),
+        "an empty record has a summary");
+  std::vector<franka::Record> record = {a_record_tick(100, 1.0), a_record_tick(101, 0.97), a_record_tick(103, 0.0)};
+  record[1].state.tau_J = {0, -70.0, 0, 20.0, 0, 0, 0};
+  record[2].state.tau_J = {0, 50.0, 0, 0, 0, 0, 0};
+  record[2].state.tau_ext_hat_filtered = {0, 0, 0, 0, 0, -4.5, 0};
+  record[1].state.K_F_ext_hat_K = {3.0, 0, -4.0, 9.0, 0, 0};
+  record[2].state.ddq_d = {523.0, 0, 0, 0, 0, 0, -10.0};
+  record[2].state.q = {0.1, -0.2, 0.3, -1.5, 0.0, 1.5, 0.785};
+  record[2].state.dq = {0.25, 0, 0, 0, 0, 0, -0.5};
+  const std::string summary = positronic_franka::control_record_summary(record);
+  const std::string expected =
+      "3 ticks from 100 to 103 ms robot time, longest gap 2 ms, least command success rate 0.97; last tick q "
+      "[0.100, -0.200, 0.300, -1.500, 0.000, 1.500, 0.785] rad, dq [0.250, 0.000, 0.000, 0.000, 0.000, 0.000, "
+      "-0.500] rad/s; peak joint torque 70.0 Nm at joint 2, 101 ms; peak external joint torque 4.5 Nm at joint 6, "
+      "103 ms; peak external force 5.0 N, 101 ms; peak commanded joint acceleration 523.0 rad/s^2 at joint 1, 103 ms";
+  check(summary == expected, "the summary reads\n" + summary + "\nnot\n" + expected);
+}
+
+void only_a_control_exception_with_a_record_writes_a_record_line() {
+  CapturedErrors captured;
+  positronic_franka::print_control_thread_error("Joint", std::runtime_error("lost"));
+  positronic_franka::print_control_thread_error("Joint", franka::ControlException("no record"));
+  positronic_franka::print_control_thread_error("Torque", franka::ControlException("reflex", {a_record_tick(7, 1.0)}));
+  const std::string expected =
+      "Joint control thread error: lost\nJoint control thread error: no record\nTorque control thread error: "
+      "reflex\nTorque control thread record: 1 ticks from 7 to 7 ms robot time, longest gap 0 ms; last tick q "
+      "[0.000, -0.800, 0.000, -2.300, 0.000, 1.600, 0.800] rad, dq [0.000, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000] "
+      "rad/s; peak joint torque 0.0 Nm at joint 1, 7 ms; peak external joint torque 0.0 Nm at joint 1, 7 ms; peak "
+      "external force 0.0 N, 7 ms; peak commanded joint acceleration 0.0 rad/s^2 at joint 1, 7 ms\n";
+  check(captured.text() == expected, "the lines read\n" + captured.text() + "not\n" + expected);
+}
+
+// A reflex that ends the loop of `mode` during a move writes libfranka's error, as before, and the summary of the
+// record that libfranka keeps of the last ticks. The move ends with libfranka's text.
+void check_a_reflex_during_a_move_writes_its_record(const positronic_franka::ControlMode& mode,
+                                                    const std::string& loop) {
+  std::string errors;
+  positronic_franka::Goal goal;
+  std::uint64_t last_ms = 0;
+  {
+    CapturedErrors captured;
+    link().reset();
+    Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, mode, 10.0);
+    robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.5));
+    check(wait_until([&] { return robot.state().time > 0.0; }), "the " + loop + " loop does not tick");
+    link().tick_by_hand();
+    link().tick(5);
+    link().load({0, 0, 0, -95.0, 0, 0, 0}, {0, 0, 0, 60.0, 0, 0, 0}, {30.0, -40.0, 0, 0, 0, 0});
+    link().reflex_after(3, REFLEX_DURING_A_MOVE);
+    link().tick(3);
+    check(wait_until([&] { return robot.goal().status == GoalStatus::ABORTED; }),
+          "the reflex does not abort the " + loop + " move");
+    goal = robot.goal();
+    last_ms = link().state().time.toMSec();
+    link().tick_freely();
+    errors = captured.text();
+  }
+  const std::string name = loop == "position" ? "Joint" : "Torque";
+  check(goal.reason == REFLEX_DURING_A_MOVE, "the " + loop + " move ends with " + goal.reason);
+  check(contains(errors, name + " control thread error: " + REFLEX_DURING_A_MOVE + "\n"),
+        "the " + loop + " loop does not write libfranka's error:\n" + errors);
+  const std::string record_line = name + " control thread record: ";
+  check(contains(errors, record_line), "the " + loop + " loop writes no record:\n" + errors);
+  const std::string record = errors.substr(errors.find(record_line));
+  for (const std::string& part :
+       {" to " + std::to_string(last_ms) + " ms robot time", std::string("least command success rate 1.00"),
+        "peak joint torque 95.0 Nm at joint 4, " + std::to_string(last_ms - 2) + " ms",
+        "peak external joint torque 60.0 Nm at joint 4, " + std::to_string(last_ms - 2) + " ms",
+        "peak external force 50.0 N, " + std::to_string(last_ms - 2) + " ms"})
+    check(contains(record, part), "the " + loop + " record does not say \"" + part + "\":\n" + record);
+}
+
+void a_reflex_during_a_position_move_writes_its_record() {
+  check_a_reflex_during_a_move_writes_its_record(InternalImpedance{}, "position");
+}
+
+void a_reflex_during_a_torque_move_writes_its_record() {
+  check_a_reflex_during_a_move_writes_its_record(SoftwareImpedance{}, "torque");
 }
 
 Robot make_bounded_robot(const std::optional<WorkspaceBounds>& bounds,
@@ -1468,6 +1575,12 @@ int main() {
        a_state_read_during_a_move_carries_the_mode_of_the_control_tick},
       {"a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left",
        a_state_read_after_a_recovery_carries_the_mode_that_the_recovery_left},
+      {"the_record_summary_gives_the_span_the_last_joints_and_each_peak_with_its_joint_and_time",
+       the_record_summary_gives_the_span_the_last_joints_and_each_peak_with_its_joint_and_time},
+      {"only_a_control_exception_with_a_record_writes_a_record_line",
+       only_a_control_exception_with_a_record_writes_a_record_line},
+      {"a_reflex_during_a_position_move_writes_its_record", a_reflex_during_a_position_move_writes_its_record},
+      {"a_reflex_during_a_torque_move_writes_its_record", a_reflex_during_a_torque_move_writes_its_record},
       {"the_fake_fr3_kinematics_give_the_fr3_flange_and_its_zero_jacobian",
        the_fake_fr3_kinematics_give_the_fr3_flange_and_its_zero_jacobian},
       {"a_reset_gives_the_fake_its_constant_jacobian_again", a_reset_gives_the_fake_its_constant_jacobian_again},
