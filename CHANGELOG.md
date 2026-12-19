@@ -12,7 +12,7 @@
   curve of the libfranka header on the numbers of `joint_speed_limits`. The check runs with no control loop.
 - `ReferenceEnvelopeError`: the mode does not start when the check fails, and the mode in force stays. The error names
   the joint and the ratio. It is not a `RuntimeError`.
-- The package builds on shared-kinematics 0.1.10.
+- The package builds on shared-kinematics 0.1.11, which adds `wait_for_rest`.
 
 ## [0.12.19] - 2026-12-18
 
