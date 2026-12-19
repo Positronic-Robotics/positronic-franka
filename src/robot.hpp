@@ -130,6 +130,10 @@ struct State {
   // The target of the last joint move after the guard, or where a brake before a side stops it. Empty before the
   // first move.
   std::optional<Vector7d> committed_target;
+  // Per joint, since the start of the Robot: the torque loop ticks that the joint range brake slowed the reference.
+  std::array<std::uint64_t, 7> reference_braked_ticks{};
+  // Per joint, since the start of the Robot: the targets that the torque loop clamped to the goal range.
+  std::array<std::uint64_t, 7> reference_band_clamps{};
 };
 
 class Robot {
@@ -205,6 +209,11 @@ class Robot {
       st.guard = guard_counts_.report();
       st.committed_target = committed_target_;
     }
+    {
+      std::lock_guard<std::mutex> lk(last_state_mutex_);
+      st.reference_braked_ticks = reference_counts_.braked_ticks;
+      st.reference_band_clamps = reference_counts_.band_clamps;
+    }
     // A stuck loop serves the same cached state for good, so no robot error can appear in it.
     if (end_stuck_loop_()) {
       add_error_(st, control_link_lost_);
@@ -251,7 +260,20 @@ class Robot {
     // A stuck loop never reaches its deadline check, so end its move here.
     end_stuck_loop_();
     std::lock_guard<std::mutex> lk(goal_mutex_);
+    if (goal_abort_ != LoopAbort::kNone) return Goal{goal_status_, loop_abort_reason_(goal_abort_)};
     return Goal{goal_status_, goal_error_};
+  }
+
+  // The time, s, in which the torque loop of `mode` moves its reference from q_from at rest to target, or to the goal
+  // range for a target past it, at 1 kHz; infinity past 60 s. Before the first SoftwareImpedance mode checks the robot
+  // curve, it takes the curve of joint_speed_limits. It counts max_reference_speed and the range brake, not
+  // max_tool_point_speed, so under a tool-point cap the reference can take longer: a caller adds that cap's time.
+  double reference_travel_s(const Vector7d& q_from, const Vector7d& target, const SoftwareImpedance& mode) const {
+    // The control period, s, and the longest travel it counts, s.
+    constexpr double travel_dt = 1e-3;
+    constexpr double travel_most_s = 60.0;
+    const sk::RateLimiter limiter(reference_limits_(mode));
+    return limiter.travel_time(q_from, Vector7d::Zero(), target, travel_dt, travel_most_s, false);
   }
 
   // Command a joint move. Poll `goal()` for IN_FLIGHT / REACHED / BOUNDED / ABORTED.
@@ -318,6 +340,8 @@ class Robot {
         std::lock_guard<std::mutex> lk(target_mutex_);
         target_goal_id_ = 0;
       }
+      // The slot can hold the limiter of an earlier mode, which a gains change in the last loop swapped out.
+      if (const auto* software = std::get_if<SoftwareImpedance>(&control_mode_)) install_reference_limiter_(*software);
       // Seed the cache from the read above, so state() has something to serve the moment the loop
       // counts as running. libfranka allows one operation on the connection at a time, so a state()
       // that falls through to readOnce() in the gap before the loop's first tick takes the
@@ -561,7 +585,7 @@ private:
             // to report ABORTED, and a caller acting on that must not have the arm still driving
             // toward the superseded target.
             if (!planned) {
-              fail_goal_(goal_in_flight, "joint target rejected by the trajectory planner");
+              abort_goal_in_loop_(goal_in_flight, LoopAbort::kPlanRejected);
               goal_in_flight = 0;
               traj.brake_to_rest();
             } else if (guard.target) {
@@ -615,22 +639,47 @@ private:
     finish_control_thread_(std::move(thread_error));
   }
 
+  // The gains of a running torque loop, from its SoftwareImpedance mode. A change keeps the spring torque ramp.
+  struct TorqueGains {
+    explicit TorqueGains(const SoftwareImpedance& imp) : spring_limiter(imp.max_spring_torque_rate) { take(imp); }
+    void take(const SoftwareImpedance& imp) {
+      Kq = Eigen::Map<const Vector7d>(imp.kq.data());
+      Kqd = Eigen::Map<const Vector7d>(imp.kqd.data());
+      Kx = Eigen::Map<const Vector6d>(imp.kx.data());
+      Kxd = Eigen::Map<const Vector6d>(imp.kxd.data());
+      spring_limiter.set_max_rate(imp.max_spring_torque_rate);
+      max_reference_speed = Eigen::Map<const Vector7d>(imp.max_reference_speed.data());
+      stiffness_point = Eigen::Map<const Eigen::Vector3d>(imp.stiffness_point.data());
+      max_tool_point_speed = imp.max_tool_point_speed;
+      tool_point = Eigen::Map<const Eigen::Vector3d>(imp.tool_point.data());
+    }
+    Vector7d Kq, Kqd;
+    Vector6d Kx, Kxd;
+    SpringTorqueRateLimiter spring_limiter;
+    Vector7d max_reference_speed;
+    Eigen::Vector3d stiffness_point;
+    std::optional<double> max_tool_point_speed;
+    Eigen::Vector3d tool_point;
+  };
+
   // Torque-interface control loop running the polymetis hybrid impedance law:
   //   tau = (J^T Kx J + Kq)(q_d - q) - (J^T Kxd J + Kqd) dq + coriolis
   // with a jump of the spring term rate-capped (impedance_law.hpp). Gravity is compensated by libfranka underneath
   // the torque command. Shares the target/stop/goal machinery with the position loop; only the reference differs:
-  // q_d moves to each target in a straight line at max_reference_speed, and moves tool_point no faster than
-  // max_tool_point_speed, where the position loop shapes a Ruckig trajectory.
-  void run_joint_torque_control_(SoftwareImpedance imp) {
-    Vector7d Kq = Eigen::Map<const Vector7d>(imp.kq.data());
-    Vector7d Kqd = Eigen::Map<const Vector7d>(imp.kqd.data());
-    Vector6d Kx = Eigen::Map<const Vector6d>(imp.kx.data());
-    Vector6d Kxd = Eigen::Map<const Vector6d>(imp.kxd.data());
-    SpringTorqueRateLimiter spring_limiter(imp.max_spring_torque_rate);
-    Vector7d max_reference_speed = Eigen::Map<const Vector7d>(imp.max_reference_speed.data());
-    Eigen::Vector3d stiffness_point = Eigen::Map<const Eigen::Vector3d>(imp.stiffness_point.data());
-    std::optional<double> max_tool_point_speed = imp.max_tool_point_speed;
-    Eigen::Vector3d tool_point = Eigen::Map<const Eigen::Vector3d>(imp.tool_point.data());
+  // q_d moves to each target in a straight line at max_reference_speed, slower near a joint limit by the range brake
+  // of its RateLimiter, and moves tool_point no faster than max_tool_point_speed, where the position loop shapes a
+  // Ruckig trajectory.
+  void run_joint_torque_control_(const SoftwareImpedance& imp) {
+    TorqueGains gains(imp);
+    // The first tick takes it from the slot that set_target_joints filled before this thread started.
+    std::unique_ptr<const sk::RateLimiter> limiter;
+    // The storage of the loop, sized here: the closure takes it by reference, since a copy of the closure into
+    // the std::function of libfranka would drop the room it has.
+    sk::RateStep step(7);
+    const Vector7d at_rest = Vector7d::Zero();
+    LoopGuard guard;
+    LineCheck line_check;
+    warm_line_check_(guard, line_check);
     std::string thread_error;
     try {
       robot_->control(
@@ -643,8 +692,8 @@ private:
          stop_ticks = 0,
          ref = Vector7d(Vector7d::Zero()),
          target = Vector7d(Vector7d::Zero()),
-         guard = LoopGuard{},
-         line_check = LineCheck{}](const franka::RobotState& st, franka::Duration period) mutable -> franka::Torques {
+         clamped = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
+                                               franka::Duration period) mutable -> franka::Torques {
           const ControlLoopWatch::Tick ticking(loop_watch_);
           const Vector7d q = Eigen::Map<const Vector7d>(st.q.data());
           const Vector7d dq = Eigen::Map<const Vector7d>(st.dq.data());
@@ -659,54 +708,59 @@ private:
           }
 
           refresh_loop_guard_(guard, &LoopGuards::torque);
-          std::optional<Vector7d> checked_from;
-          if (!stopping && has_target_.load()) {
+          if (has_new_gains_.load()) {
             std::lock_guard<std::mutex> lk(target_mutex_);
-            target = target_q_;
-            checked_from = target_from_;
-            goal_in_flight = std::exchange(target_goal_id_, 0);
-            elapsed_s = 0.0;
-            deadline_s = std::exchange(target_deadline_s_, 0.0);
-            has_target_.store(false);
+            gains.take(new_gains_);
+            // Swap, not move: the control thread must not free the old limiter.
+            if (new_reference_limiter_) limiter.swap(new_reference_limiter_);
+            has_new_gains_.store(false);
+          }
+
+          std::optional<Vector7d> checked_from;
+          bool band_clamped = false;
+          if (!stopping && has_target_.load()) {
+            {
+              std::lock_guard<std::mutex> lk(target_mutex_);
+              target = target_q_;
+              checked_from = target_from_;
+              goal_in_flight = std::exchange(target_goal_id_, 0);
+              elapsed_s = 0.0;
+              deadline_s = std::exchange(target_deadline_s_, 0.0);
+              has_target_.store(false);
+            }
             line_check.clear();
+            // The goal band: from the live reference, a target deeper than the goal range ends short at its edge.
+            limiter->goal_within_range_into(ref, target, clamped);
+            band_clamped = clamped != target;
+            if (band_clamped) target = end_in_the_goal_range_(goal_in_flight, target, clamped);
           } else if (stopping) {
             line_check.clear();
           }
-          // The guard checked the move from where the reference was then. From where it is now, check its self pairs
-          // again.
-          if (checked_from && guard.target && *checked_from != ref && !guard.target->model().self.pairs.empty())
+          // The guard checked the move from where the reference was then, to the target before the band clamp. Check
+          // the self pairs of the move from where the reference is now, to the target in force.
+          if (guard.target && !guard.target->model().self.pairs.empty() &&
+              (band_clamped || (checked_from && *checked_from != ref)))
             line_check.start(*guard.target, ref, target);
-          if (guard.target && line_check.pending() && line_check.step(*guard.target, PLAN_CHECK_SAMPLES))
-            target = end_the_torque_move_short_(SELF_COLLISION_KEY, line_check.checked_point(), guard.version,
-                                                goal_in_flight, target);
-
-          if (has_new_gains_.load()) {
-            std::lock_guard<std::mutex> lk(target_mutex_);
-            Kq = Eigen::Map<const Vector7d>(new_gains_.kq.data());
-            Kqd = Eigen::Map<const Vector7d>(new_gains_.kqd.data());
-            Kx = Eigen::Map<const Vector6d>(new_gains_.kx.data());
-            Kxd = Eigen::Map<const Vector6d>(new_gains_.kxd.data());
-            spring_limiter.set_max_rate(new_gains_.max_spring_torque_rate);
-            max_reference_speed = Eigen::Map<const Vector7d>(new_gains_.max_reference_speed.data());
-            stiffness_point = Eigen::Map<const Eigen::Vector3d>(new_gains_.stiffness_point.data());
-            max_tool_point_speed = new_gains_.max_tool_point_speed;
-            tool_point = Eigen::Map<const Eigen::Vector3d>(new_gains_.tool_point.data());
-            has_new_gains_.store(false);
+          if (guard.target && line_check.pending() && line_check.step(*guard.target, PLAN_CHECK_SAMPLES)) {
+            const Vector7d stop = line_check.checked_point();
+            end_the_move_short_(goal_in_flight, target, stop, SELF_COLLISION_KEY, guard.version);
+            target = stop;
           }
 
           record_deepest_(guard, q);
 
           // No trajectory here: the impedance law moves the arm. The speed cap on q_d keeps a large jump in the
-          // target from becoming a large spring pull, at any command rate.
-          Vector7d next_ref = move_reference_toward(ref, target, max_reference_speed, period.toSec());
-          if (max_tool_point_speed && next_ref != ref) {
-            const SpatialJacobian J_ref = flange_point_jacobian_at_(st, ref, tool_point);
-            next_ref = limit_tool_point_speed(ref, next_ref, J_ref.topRows<3>(), *max_tool_point_speed,
+          // target from becoming a large spring pull, at any command rate. A period of 0 is a hold.
+          limiter->step_into(ref, at_rest, target, period.toSec(), step);
+          Vector7d next_ref = step.q;
+          if (gains.max_tool_point_speed && next_ref != ref) {
+            const SpatialJacobian J_ref = flange_point_jacobian_at_(st, ref, gains.tool_point);
+            next_ref = limit_tool_point_speed(ref, next_ref, J_ref.topRows<3>(), *gains.max_tool_point_speed,
                                               period.toSec());
           }
           if (guard.box && next_ref != ref) next_ref = slow_near_the_box_(guard, ref, next_ref, target, period.toSec());
-          const SpatialJacobian J = flange_point_jacobian_(st, stiffness_point);
-          const Matrix7d Kp = J.transpose() * Kx.asDiagonal() * J + Matrix7d(Kq.asDiagonal());
+          const SpatialJacobian J = flange_point_jacobian_(st, gains.stiffness_point);
+          const Matrix7d Kp = J.transpose() * gains.Kx.asDiagonal() * J + Matrix7d(gains.Kq.asDiagonal());
           if (guard.box) next_ref = cap_the_press_(guard, q, ref, next_ref, Kp);
           ref = line_check.within_checked(next_ref);
 
@@ -731,13 +785,14 @@ private:
             std::lock_guard<std::mutex> lk(last_state_mutex_);
             last_state_ = st;
             last_software_ref_ = ref;
+            for (const int j : step.joint_limit) ++reference_counts_.braked_ticks[static_cast<std::size_t>(j)];
           }
 
           const auto cor = model_->coriolis(st);
 
-          const Matrix7d Kd = J.transpose() * Kxd.asDiagonal() * J + Matrix7d(Kqd.asDiagonal());
+          const Matrix7d Kd = J.transpose() * gains.Kxd.asDiagonal() * J + Matrix7d(gains.Kqd.asDiagonal());
           const Vector7d tau = impedance_torque(Kp, Kd, ref, q, dq, Eigen::Map<const Vector7d>(cor.data()),
-                                                spring_limiter, max_reference_speed, period.toSec());
+                                                gains.spring_limiter, gains.max_reference_speed, period.toSec());
 
           std::array<double, 7> tau_arr;
           Eigen::Map<Vector7d>(tau_arr.data()) = tau;
@@ -746,7 +801,7 @@ private:
           if (stopping) {
             // The spring at ref = q plus damping brings the arm to rest; finish once at rest (capped).
             ++stop_ticks;
-            if (stop_has_settled(spring_limiter, dq, MOTION_START_VELOCITY_TOLERANCE) ||
+            if (stop_has_settled(gains.spring_limiter, dq, MOTION_START_VELOCITY_TOLERANCE) ||
                 stop_ticks >= SETTLE_TICKS_CAP) {
               cmd.motion_finished = true;
             }
@@ -768,6 +823,7 @@ private:
     std::lock_guard<std::mutex> lk(goal_mutex_);
     goal_status_ = GoalStatus::IN_FLIGHT;
     goal_error_.clear();
+    goal_abort_ = LoopAbort::kNone;
     goal_bounded_ = bounded;
     return ++goal_id_;
   }
@@ -780,6 +836,31 @@ private:
     if (goal_status_ != GoalStatus::IN_FLIGHT || goal_id_ != id) return;
     goal_status_ = status == GoalStatus::REACHED && goal_bounded_ ? GoalStatus::BOUNDED : status;
     goal_error_ = std::move(reason);
+    goal_abort_ = LoopAbort::kNone;
+  }
+
+  // Why the control thread ended a move short. goal() writes the text, so a tick builds no string.
+  enum class LoopAbort { kNone, kDeadline, kPlanRejected };
+
+  static const char* loop_abort_reason_(LoopAbort abort) {
+    switch (abort) {
+      case LoopAbort::kDeadline:
+        return "the arm did not reach the target within the deadline";
+      case LoopAbort::kPlanRejected:
+        return "joint target rejected by the trajectory planner";
+      case LoopAbort::kNone:
+        break;
+    }
+    return "";
+  }
+
+  // ABORTED for the move `id` names, from the control thread, as settle_goal_ does.
+  void abort_goal_in_loop_(std::uint64_t id, LoopAbort abort) {
+    std::lock_guard<std::mutex> lk(goal_mutex_);
+    if (goal_status_ != GoalStatus::IN_FLIGHT || goal_id_ != id) return;
+    goal_status_ = GoalStatus::ABORTED;
+    goal_error_.clear();
+    goal_abort_ = abort;
   }
 
   // Settle whichever move is in flight, for the paths that cannot name an id: a dying control loop
@@ -822,7 +903,7 @@ private:
         complete_goal_(id);
         return true;
       case Arrival::Stalled:
-        fail_goal_(id, "the arm did not reach the target within the deadline");
+        abort_goal_in_loop_(id, LoopAbort::kDeadline);
         return true;
       case Arrival::InFlight:
         return false;
@@ -1001,19 +1082,38 @@ private:
     guard.version = guards_version_.load();
   }
 
-  // Ends the torque-loop move to `target` at `stop`, the last point before a bounded part passes its floor at `side`, or
-  // two links come closer than the clearance at SELF_COLLISION_KEY. The goal ends BOUNDED, and the committed target
-  // becomes `stop`. Returns `stop`.
-  Vector7d end_the_torque_move_short_(std::string_view side, const Vector7d& stop, std::uint64_t version,
-                                      std::uint64_t goal, const Vector7d& target) {
+  // Ends the move `goal` to `target` short at `stop`: the goal ends BOUNDED where it would end REACHED, and the
+  // committed target becomes `stop` while it is still `target`. A guard of generation `version` that ends it at `side`,
+  // or at SELF_COLLISION_KEY, counts a binding there.
+  void end_the_move_short_(std::uint64_t goal, const Vector7d& target, const Vector7d& stop,
+                           std::optional<std::string_view> side = std::nullopt, std::uint64_t version = 0) {
     {
       std::lock_guard<std::mutex> lk(goal_mutex_);
-      if (goal_id_ == goal && goal_status_ == GoalStatus::IN_FLIGHT) goal_bounded_ = true;
+      if (goal != 0 && goal_id_ == goal && goal_status_ == GoalStatus::IN_FLIGHT) goal_bounded_ = true;
     }
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    if (guards_version_.load() == version) guard_counts_.count_binding(side);
+    if (side && guards_version_.load() == version) guard_counts_.count_binding(*side);
     if (committed_target_ == target) committed_target_ = stop;
-    return stop;
+  }
+
+  // Ends the torque-loop move `goal` to `target` at `clamped`, its clamp to the goal range, and counts each clamped
+  // joint. Returns `clamped`.
+  Vector7d end_in_the_goal_range_(std::uint64_t goal, const Vector7d& target, const Vector7d& clamped) {
+    end_the_move_short_(goal, target, clamped);
+    std::lock_guard<std::mutex> lk(last_state_mutex_);
+    for (int j = 0; j < 7; ++j)
+      if (clamped(j) != target(j)) ++reference_counts_.band_clamps[static_cast<std::size_t>(j)];
+    return clamped;
+  }
+
+  // Gives `guard` the guards of the torque loop, and sizes the storage of `line_check` for its self pairs, before the
+  // loop starts. A guard that the loop takes later sizes the check on its first start.
+  void warm_line_check_(LoopGuard& guard, LineCheck& line_check) {
+    refresh_loop_guard_(guard, &LoopGuards::torque);
+    if (!guard.target || guard.target->model().self.pairs.empty()) return;
+    const Vector7d middle = 0.5 * (arm_model_.chain.lower_limits() + arm_model_.chain.upper_limits());
+    line_check.start(*guard.target, middle, middle);
+    line_check.clear();
   }
 
   // One tick of the position loop on a plan to `target` that the guard checks. Near the box the velocity scale steps,
@@ -1058,14 +1158,8 @@ private:
   void brake_before_a_floor_(std::string_view side, TrajectoryGenerator& traj, std::uint64_t version,
                              std::uint64_t goal, const Vector7d& target) {
     brake_before(traj, side);
-    {
-      std::lock_guard<std::mutex> lk(goal_mutex_);
-      if (goal_id_ == goal && goal_status_ == GoalStatus::IN_FLIGHT) goal_bounded_ = true;
-    }
     const std::array<double, 7> stop = traj.position_at(traj.duration());
-    std::lock_guard<std::mutex> lk(guard_mutex_);
-    if (guards_version_.load() == version) guard_counts_.count_binding(side);
-    if (committed_target_ == target) committed_target_ = Eigen::Map<const Vector7d>(stop.data());
+    end_the_move_short_(goal, target, Eigen::Map<const Vector7d>(stop.data()), side, version);
   }
 
   // Keeps, per side, the deepest pass of a bounded part past its floor at the measured joints.
@@ -1248,6 +1342,8 @@ private:
   std::mutex goal_mutex_;
   GoalStatus goal_status_ = GoalStatus::NONE;
   std::string goal_error_;
+  // Why the control thread ended that move short; kNone when goal_error_ says it.
+  LoopAbort goal_abort_ = LoopAbort::kNone;
   // Names the move `goal_status_` describes. Ids start at 1; 0 names no move.
   std::uint64_t goal_id_ = 0;
   // The guard shortened the target of that move.
@@ -1259,6 +1355,12 @@ private:
   // The software-impedance loop's reference, published so state() can report the tracked q_d; empty
   // whenever the torque loop is not running.
   std::optional<Vector7d> last_software_ref_;
+  // What the range brake and the goal band of the torque loop did since the start of the Robot.
+  struct ReferenceCounts {
+    std::array<std::uint64_t, 7> braked_ticks{};
+    std::array<std::uint64_t, 7> band_clamps{};
+  };
+  ReferenceCounts reference_counts_;
 
   const double relative_dynamics_factor_{1.0};
   // Read when a motion command starts the loop; the running loop never reads it — a software gains
@@ -1288,25 +1390,50 @@ private:
   std::optional<Vector7d> committed_target_;
   // A gains-only SoftwareImpedance change, picked up by the running torque loop mid-session.
   SoftwareImpedance new_gains_;
+  // The reference limiter of new_gains_, which the loop swaps with its own.
+  std::unique_ptr<const sk::RateLimiter> new_reference_limiter_;
   std::atomic<bool> has_new_gains_{false};
-  // The speed cap and the range brake of the torque loop reference that passed the check against the robot's curve.
-  std::optional<sk::RateLimits> reference_envelope_;
+  // The joint speed curve whose share the torque loop reference keeps to: joint_speed_limits_ until the check, then the
+  // curve the check passed, the robot's own where it reports one.
+  std::optional<sk::JointSpeedLimits> reference_curve_ = joint_speed_limits_;
+  bool reference_envelope_checked_ = false;
+  bool warned_of_no_joint_speed_limits_ = false;
 
   // Checks the reference envelope once per Robot, with no control loop running. The curve is the robot's own where it
   // reports one; else the header curve of the linked libfranka, on the numbers of joint_speed_limits_.
   void check_reference_envelope_() {
-    if (!joint_speed_limits_ || reference_envelope_) return;
+    if (!joint_speed_limits_ || reference_envelope_checked_) return;
     const Eigen::VectorXd& lower = arm_model_.chain.lower_limits();
     const Eigen::VectorXd& upper = arm_model_.chain.upper_limits();
-    if (const std::optional<sk::JointSpeedLimits> robot = robot_speed_limits(*robot_)) {
+    if (std::optional<sk::JointSpeedLimits> robot = robot_speed_limits(*robot_)) {
       const auto curve = [&robot](const Eigen::VectorXd& q, Eigen::VectorXd& down, Eigen::VectorXd& up) {
         sk::speed_limits_at(*robot, q, down, up);
       };
-      reference_envelope_ = checked_reference_envelope(*robot, lower, upper, curve, reference_share_);
+      checked_reference_envelope(*robot, lower, upper, curve, reference_share_);
+      reference_curve_ = std::move(robot);
     } else {
-      reference_envelope_ =
-          checked_reference_envelope(*joint_speed_limits_, lower, upper, header_speed_curve, reference_share_);
+      checked_reference_envelope(*joint_speed_limits_, lower, upper, header_speed_curve, reference_share_);
     }
+    reference_envelope_checked_ = true;
+  }
+
+  // The limits of the torque loop reference of `mode`: share of reference_curve_. With no joint_speed_limits, the speed
+  // cap alone on the joint range.
+  sk::RateLimits reference_limits_(const SoftwareImpedance& mode) const {
+    const Eigen::VectorXd speed = Eigen::Map<const Vector7d>(mode.max_reference_speed.data());
+    const sk::RateLimits base =
+        reference_base(speed, arm_model_.chain.lower_limits(), arm_model_.chain.upper_limits());
+    return reference_curve_ ? sk::within_share(base, *reference_curve_, reference_share_) : base;
+  }
+
+  // Hands the torque loop the gains of `mode` and its reference limiter, built here. The limiter that leaves the slot
+  // is freed here too, after the lock.
+  void install_reference_limiter_(const SoftwareImpedance& mode) {
+    auto limiter = std::make_unique<const sk::RateLimiter>(reference_limits_(mode));
+    std::lock_guard<std::mutex> lk(target_mutex_);
+    new_gains_ = mode;
+    new_reference_limiter_.swap(limiter);
+    has_new_gains_.store(true);
   }
 
   // The unconditional half of set_control_mode; the constructor uses it to force-apply the initial mode.
@@ -1316,14 +1443,18 @@ private:
     const bool gains_handoff = std::holds_alternative<SoftwareImpedance>(mode) &&
                                std::holds_alternative<SoftwareImpedance>(control_mode_);
     if (!gains_handoff) stop_control_loop_();
-    if (std::holds_alternative<SoftwareImpedance>(mode)) check_reference_envelope_();
+    if (std::holds_alternative<SoftwareImpedance>(mode)) {
+      check_reference_envelope_();
+      if (!joint_speed_limits_ && !std::exchange(warned_of_no_joint_speed_limits_, true))
+        std::cerr << "SoftwareImpedance with no joint_speed_limits: the torque loop reference has no joint range "
+                     "brake. A later positronic-franka release refuses this mode without them."
+                  << std::endl;
+    }
     control_mode_ = mode;
     if (const auto* internal = std::get_if<InternalImpedance>(&control_mode_)) {
       robot_->setJointImpedance(internal->k_theta);
     } else {
-      std::lock_guard<std::mutex> lk(target_mutex_);
-      new_gains_ = std::get<SoftwareImpedance>(control_mode_);
-      has_new_gains_.store(true);
+      install_reference_limiter_(std::get<SoftwareImpedance>(control_mode_));
     }
   }
 

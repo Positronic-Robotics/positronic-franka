@@ -67,20 +67,25 @@ inline std::string envelope_failure(const sk::EnvelopeCheck& check, double share
   return out.str();
 }
 
+// The torque loop reference with no range brake: the speed cap max_speed on the joint range [lower, upper], no
+// acceleration cap, and a step of at most REFERENCE_MAX_DT.
+inline sk::RateLimits reference_base(const Eigen::VectorXd& max_speed, const Eigen::VectorXd& lower,
+                                     const Eigen::VectorXd& upper) {
+  return {{max_speed, Eigen::VectorXd::Constant(max_speed.size(), std::numeric_limits<double>::infinity()),
+           REFERENCE_MAX_DT},
+          lower,
+          upper};
+}
+
 // The speed cap and the range brake of the torque loop reference at any max_reference_speed: `share` of `limits` on
 // the joint range [lower, upper]. Raises ReferenceEnvelopeError where the dt 0 speed of the reference passes `share`
 // of `curve`, which gives the maker's limits at q as sk::speed_limits_at does.
 template <class Curve>
 sk::RateLimits checked_reference_envelope(const sk::JointSpeedLimits& limits, const Eigen::VectorXd& lower,
                                           const Eigen::VectorXd& upper, const Curve& curve, double share) {
-  const Eigen::Index n = lower.size();
-  limits.check(n);
+  limits.check(lower.size());
   const int points = envelope_points(limits, lower, upper);
-  const sk::RateLimits base{
-      {limits.max_speed, Eigen::VectorXd::Constant(n, std::numeric_limits<double>::infinity()), REFERENCE_MAX_DT},
-      lower,
-      upper};
-  sk::RateLimits envelope = sk::within_share(base, limits, share);
+  sk::RateLimits envelope = sk::within_share(reference_base(limits.max_speed, lower, upper), limits, share);
   sk::EnvelopeCheck check;
   try {
     check = sk::envelope_within_curve(envelope, curve, share, points);
