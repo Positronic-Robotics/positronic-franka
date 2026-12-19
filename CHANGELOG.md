@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.20] - 2026-12-19
+
 ### Added
 - `Robot(joint_speed_limits=, reference_share=)`. `joint_speed_limits` is the maker's FR3 joint speed curve, a
   `shared_kinematics.JointSpeedLimits` (`shared_kinematics.arm_table('fr3').joint_speed.limits()`).
