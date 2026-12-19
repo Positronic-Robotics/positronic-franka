@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.22] - 2026-12-19
+
 ### Added
 - The position loop and the torque loop write a second line to stderr after their error line when a libfranka
   `ControlException` ends them: `Joint control thread record: ...` or `Torque control thread record: ...`. The line
