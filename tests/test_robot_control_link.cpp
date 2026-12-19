@@ -457,8 +457,8 @@ void only_a_control_exception_with_a_record_writes_a_record_line() {
   check(captured.text() == expected, "the lines read\n" + captured.text() + "not\n" + expected);
 }
 
-// A reflex that ends the loop of `mode` during a move writes libfranka's error, as before, and the summary of the
-// record that libfranka keeps of the last ticks. The move ends with libfranka's text.
+// A reflex that ends the loop of `mode` during a move writes libfranka's error and the summary of the record that
+// libfranka keeps of the last ticks. The move ends with libfranka's text.
 void check_a_reflex_during_a_move_writes_its_record(const positronic_franka::ControlMode& mode,
                                                     const std::string& loop) {
   std::string errors;
