@@ -1081,7 +1081,8 @@ private:
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
     guard.target = (guards_.*loop).target;
-    guard.depth = guards_.depth;
+    // The torque loop's box is the box of the bounds, with their pad allowance.
+    guard.depth = guards_.torque.box;
     guard.press_cap = workspace_bounds_ ? workspace_bounds_->press_cap() : 0.0;
     guard.version = guards_version_.load();
   }
