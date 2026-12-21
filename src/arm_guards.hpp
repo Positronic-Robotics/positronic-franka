@@ -80,12 +80,15 @@ inline std::optional<WorkspaceBounds> with_no_pad_depth(const std::optional<Work
 struct LoopGuards {
   ArmGuards position;
   ArmGuards torque;
+  // The box of the bounds, with the pad allowance of each side: both loops report the deepest pass past it.
+  std::shared_ptr<const sk::Guard> depth;
 };
 
 inline LoopGuards make_loop_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,
                                    bool clip_self_collision) {
-  return {make_arm_guards(model, with_no_pad_depth(bounds), clip_self_collision),
-          make_arm_guards(model, bounds, clip_self_collision)};
+  ArmGuards torque = make_arm_guards(model, bounds, clip_self_collision);
+  std::shared_ptr<const sk::Guard> depth = torque.box;
+  return {make_arm_guards(model, with_no_pad_depth(bounds), clip_self_collision), std::move(torque), std::move(depth)};
 }
 
 }  // namespace positronic_franka

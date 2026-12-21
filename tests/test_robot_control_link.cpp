@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1326,6 +1327,33 @@ void a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only
   robot.stop();
 }
 
+// The deepest pass at the desk after a position-loop move up from `start`, with the pads at a_desk_under_the_pad().
+std::optional<double> deepest_desk_pass_on_a_move_up_from(const Vector7d& start) {
+  link().reset();
+  link().place({start(0), start(1), start(2), start(3), start(4), start(5), start(6)});
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, InternalImpedance{}, TIMEOUT_S, a_desk_under_the_pad(),
+              false, fr3_with_pads_below_the_gripper());
+  const Vector7d hand_down = Eigen::Map<const Vector7d>(HAND_DOWN.data());
+  robot.set_target_joints(hand_down);
+  check(arm_comes_to(robot, hand_down), "the arm does not move up to the hand down");
+  const auto deepest = robot.state().guard.deepest;
+  robot.stop();
+  if (!deepest.count("desk")) return std::nullopt;
+  return deepest.at("desk");
+}
+
+// The position loop stops a pad at the desk, but it reports the depth past the box of the bounds, with its pad depth.
+void the_position_loop_reports_the_depth_past_the_box_with_its_pad_depth() {
+  const std::optional<double> inside = deepest_desk_pass_on_a_move_up_from(pad_past_the_desk(0.01));
+  check(!inside, "a pad 10 mm in its 30 mm depth reports a pass of " + std::to_string(inside.value_or(0.0)) + " m");
+  const Vector7d deep = pad_past_the_desk(0.035);
+  const double past_the_depth = -pad_height(a_desk_under_the_pad(), deep) - 0.03;
+  const std::optional<double> pass = deepest_desk_pass_on_a_move_up_from(deep);
+  check(pass && std::abs(*pass - past_the_depth) < 1e-9,
+        "a pad " + std::to_string(past_the_depth) + " m past its depth reports a pass of " +
+            std::to_string(pass.value_or(0.0)) + " m");
+}
+
 // The fastest that the reference takes the pad down past the desk in the first second of a torque-loop move, m/s.
 double fastest_pad_speed_past_the_desk(double touch_speed) {
   const WorkspaceBounds desk = a_desk_under_the_pad(touch_speed);
@@ -1631,6 +1659,8 @@ int main() {
       {"the_state_keeps_the_deepest_pass_past_a_floor", the_state_keeps_the_deepest_pass_past_a_floor},
       {"a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only",
        a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only},
+      {"the_position_loop_reports_the_depth_past_the_box_with_its_pad_depth",
+       the_position_loop_reports_the_depth_past_the_box_with_its_pad_depth},
       {"past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box",
        past_the_desk_the_pad_moves_at_most_at_the_touch_speed_of_the_box},
       {"the_press_cap_holds_the_reference_where_the_spring_presses_the_pad_with_the_cap",

@@ -134,8 +134,8 @@ struct GuardReport {
   // Per side: how many control-loop ticks that side slowed. The torque loop counts the side that slowed the reference
   // most; the position loop counts the side of its last step down while its velocity scale is below 1.
   std::map<std::string, std::uint64_t> slowed_ticks;
-  // Per side: the deepest that a bounded part went past its floor at that side, from the measured joints, m.
-  // A side that no part passed has no entry.
+  // Per side: the deepest that a bounded part went past its floor at that side, from the measured joints, m. A pad
+  // counts only past the pad allowance of its side, in both control loops. A side that no part passed has no entry.
   std::map<std::string, double> deepest;
   // Per side: how many torque-loop ticks the press cap held the reference back from a pad past that side.
   std::map<std::string, std::uint64_t> pressed_ticks;

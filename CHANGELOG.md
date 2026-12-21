@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
+  position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with
+  the pads in their allowance past the desk, the move back in the position loop reported a pass that no part made. The
+  guard of the position loop does not change: it still stops a pad at each side.
+
 ## [0.12.22] - 2026-12-19
 
 ### Added

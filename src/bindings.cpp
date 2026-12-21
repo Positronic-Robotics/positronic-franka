@@ -237,7 +237,8 @@ PYBIND11_MODULE(_franka, m) {
           "deepest",
           [](const positronic_franka::State& s) { return s.guard.deepest; },
           "Per side: the deepest that a bounded point went past its floor, from the measured joints, m, since the "
-          "last set_workspace_bounds or the start of the Robot. A side that no point passed has no entry")
+          "last set_workspace_bounds or the start of the Robot. A pad counts only past the pad allowance of its side, "
+          "in both control loops. A side that no point passed has no entry")
       .def_property_readonly(
           "pressed_ticks",
           [](const positronic_franka::State& s) { return s.guard.pressed_ticks; },
