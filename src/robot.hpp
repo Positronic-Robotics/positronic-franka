@@ -1060,6 +1060,8 @@ private:
   struct LoopGuard {
     // The guard of the box; empty with no bounds.
     std::shared_ptr<const sk::Guard> box;
+    // The guard of the box of the bounds, with their pad allowance, for the deepest pass; empty with no bounds.
+    std::shared_ptr<const sk::Guard> depth;
     // The guard that clips each joint target on the straight joint line from the reference; empty when none does.
     std::shared_ptr<const sk::Guard> target;
     // The generation of these guards. The loop writes to the guard report only while it is the generation in force.
@@ -1079,6 +1081,8 @@ private:
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
     guard.target = (guards_.*loop).target;
+    // The torque loop's box is the box of the bounds, with their pad allowance.
+    guard.depth = guards_.torque.box;
     guard.press_cap = workspace_bounds_ ? workspace_bounds_->press_cap() : 0.0;
     guard.version = guards_version_.load();
   }
@@ -1163,10 +1167,10 @@ private:
     end_the_move_short_(goal, target, Eigen::Map<const Vector7d>(stop.data()), side, version);
   }
 
-  // Keeps, per side, the deepest pass of a bounded part past its floor at the measured joints.
+  // Keeps, per side, the deepest pass of a bounded part past its floor in the box of the bounds at the measured joints.
   void record_deepest_(LoopGuard& guard, const Vector7d& q) {
-    if (!guard.box) return;
-    guard.box->distances(q, guard.scratch, guard.rows);
+    if (!guard.depth) return;
+    guard.depth->distances(q, guard.scratch, guard.rows);
     std::lock_guard<std::mutex> lk(guard_mutex_);
     if (guards_version_.load() != guard.version) return;
     for (const sk::PlaneDistance& row : guard.rows.planes)
