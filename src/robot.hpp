@@ -35,10 +35,10 @@
 #include "control_modes.hpp"
 #include "franka_speed_curve.hpp"
 #include "impedance_law.hpp"
+#include "last_gripper_report.hpp"
 #include "pose_ik.hpp"
 #include "trajectory_generator.hpp"
 #include "arm_guards.hpp"
-#include "gripper_opening.hpp"
 #include "plan_check.hpp"
 #include "press_limit.hpp"
 #include "reference_envelope.hpp"
@@ -204,9 +204,9 @@ class Robot {
   }
 
   // The gripper is at opening `measured` and moves to `commanded`, 0 closed to 1 open. A hull of the arm model with
-  // offsets then meets the sides where the fingers are on that move. With no report for GRIPPER_REPORT_FRESH_FOR, it
+  // offsets then meets the sides where the fingers are on that move. With no report for GripperReport::FRESH_S, it
   // meets them at every opening. Raises std::invalid_argument for a value outside 0 to 1.
-  void set_gripper_opening(double measured, double commanded) { gripper_.report(measured, commanded); }
+  void set_gripper_opening(double measured, double commanded) { gripper_.set(measured, commanded); }
 
   // The move in flight, read without blocking.
   Goal goal() {
@@ -1086,8 +1086,10 @@ private:
   // Gives a control loop the gripper opening of this tick, and the guards of its `loop` in force when
   // set_workspace_bounds changed them since it last looked.
   void refresh_loop_guard_(LoopGuard& guard, ArmGuards LoopGuards::*loop) {
-    guard.motion = gripper_.to_commanded();
-    guard.measured = gripper_.measured();
+    const sk::GripperReport gripper = gripper_.get();
+    const double now = LastGripperReport::now();
+    guard.motion = gripper.to_commanded(now);
+    guard.measured = gripper.measured(now);
     if (guards_version_.load() == guard.version) return;
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
@@ -1423,7 +1425,7 @@ private:
   // The arm that the guards check: the model given at the start, or fr3_arm_model().
   const sk::ArmModel arm_model_;
   // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.
-  GripperOpening gripper_;
+  LastGripperReport gripper_;
   // The guard: the workspace bounds, its core guards, what it did, and the target it let through. Written only at
   // rest or by the caller of set_target_joints.
   std::mutex guard_mutex_;
