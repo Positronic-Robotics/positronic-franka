@@ -29,7 +29,8 @@ constexpr int PLAN_CHECK_SAMPLES = 16;
 constexpr int PLAN_CHECK_BRAKES = 4;
 // The measured opening of a gripper that stands still moves by less than this.
 constexpr double OPENING_TOLERANCE = 0.02;
-// The check reads the hull of a part only nearer than this to a side, m, and the capsule that holds it farther away.
+// The check reads the hull of a part only nearer than this to a side, or to the widest margin inside a side, m, and
+// the capsule that holds it farther away.
 constexpr double PLAN_CHECK_HULL_BAND = 0.02;
 
 // Where the plan check finds a bounded part past its floor at a side, or two links closer than the clearance.
@@ -129,7 +130,7 @@ class PlanCheck {
     out.planned = traj.for_each_brake_pose(t, PLAN_CHECK_SPACING_S, [&](const std::array<double, 7>& pose) {
       const Vector7d q = Eigen::Map<const Vector7d>(pose.data());
       if (read && rate.dot((q - *read).cwiseAbs()) < margin) return true;
-      guard.check_values(q, scratch_, values_, {}, opening_, PLAN_CHECK_HULL_BAND);
+      guard.check_values(q, scratch_, values_, {}, opening_, hull_below_);
       out.side = floor_passed_(values_);
       if (out.side) return false;
       read = q;
@@ -142,20 +143,25 @@ class PlanCheck {
   std::optional<PlanPass> check_next_point_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_point_ = std::min(next_point_ + PLAN_CHECK_SPACING_S, traj.duration());
     const std::array<double, 7> point = traj.position_at(next_point_);
-    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_, {}, opening_, PLAN_CHECK_HULL_BAND);
+    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_, {}, opening_, hull_below_);
     if (std::optional<std::string_view> side = floor_passed_(values_)) return PlanPass{*side, false};
     return std::nullopt;
   }
 
   // The floor of each check of `start`, in the order of Guard::check_values: its floor, or its value at `start` when
-  // that is less, less the path tolerance.
+  // that is less, less the path tolerance. Sets the distance below which a check reads the hull of a part.
   void floors_of_(const shared_kinematics::Guard& guard, const shared_kinematics::Distances& start) {
     const double tolerance = guard.params().path_tolerance;
     floors_.clear();
     for (std::size_t k = 0; k < start.pairs.size(); ++k)
       floors_.push_back(std::min(guard.self_pair_limit(static_cast<int>(k)), start.pairs[k].clearance) - tolerance);
-    for (const shared_kinematics::PlaneDistance& row : start.planes)
+    double highest = 0.0;
+    for (const shared_kinematics::PlaneDistance& row : start.planes) {
       floors_.push_back(std::min(row.floor, row.distance) - tolerance);
+      highest = std::max(highest, floors_.back());
+    }
+    // Above each floor, so that a capsule alone never fails a check.
+    hull_below_ = highest + PLAN_CHECK_HULL_BAND;
   }
 
   // The side of the first plane check of `values` past its floor, else SELF_COLLISION_KEY for a self pair past its
@@ -206,6 +212,7 @@ class PlanCheck {
   double next_brake_ = 0.0;
   shared_kinematics::Distances start_;
   std::vector<double> floors_;
+  double hull_below_ = PLAN_CHECK_HULL_BAND;
   // The work storage of the calls.
   shared_kinematics::Guard::Scratch scratch_;
   shared_kinematics::Distances rows_;
