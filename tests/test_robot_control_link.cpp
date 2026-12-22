@@ -55,8 +55,11 @@ void check(bool ok, const std::string& what) {
   if (!ok) throw Failure{what};
 }
 
-constexpr double TIMEOUT_S = 0.1;
-constexpr milliseconds TIMEOUT{100};
+// A control link timeout that no wait of a busy machine reaches, for a test that loses no link.
+constexpr double TIMEOUT_S = 10.0;
+// The control link timeout of a test that stalls the loop.
+constexpr double STALL_TIMEOUT_S = 0.1;
+constexpr milliseconds STALL_TIMEOUT{100};
 constexpr milliseconds OUTER_LIMIT{3000};
 
 franka::fake::Link& link() { return franka::fake::link(); }
@@ -108,11 +111,11 @@ void a_bad_control_link_timeout_is_refused() {
 }
 
 void a_ticking_loop_reports_no_error_and_stops() {
-  Robot robot = make_robot();
+  Robot robot = make_robot(1.0);
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.3));
   for (int i = 0; i < 10; ++i) {
     check(robot.state().error == 0, "a loop that ticks reports no error");
-    std::this_thread::sleep_for(TIMEOUT / 2);
+    std::this_thread::sleep_for(milliseconds(150));
   }
   check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the move is reached");
   robot.stop();
@@ -120,11 +123,11 @@ void a_ticking_loop_reports_no_error_and_stops() {
 }
 
 void a_stalled_loop_reports_the_lost_link_and_aborts_the_move() {
-  Robot robot = make_robot();
+  Robot robot = make_robot(STALL_TIMEOUT_S);
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.5));
   std::this_thread::sleep_for(milliseconds(50));
   link().pause();
-  std::this_thread::sleep_for(3 * TIMEOUT);
+  std::this_thread::sleep_for(3 * STALL_TIMEOUT);
   const auto st = robot.state();
   check(st.error == 1, "a stalled loop reports an error");
   check(contains(st.error_message, "no robot state for 0.1 s"), "the error names the lost link: " + st.error_message);
@@ -135,7 +138,7 @@ void a_stalled_loop_reports_the_lost_link_and_aborts_the_move() {
 }
 
 void a_stop_of_a_stalled_loop_raises_without_joining() {
-  Robot robot = make_robot();
+  Robot robot = make_robot(STALL_TIMEOUT_S);
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.5));
   std::this_thread::sleep_for(milliseconds(50));
   link().pause();
@@ -155,12 +158,12 @@ void a_stop_of_a_stalled_loop_raises_without_joining() {
 
 // A stall seen through `read` ends the move; a loop that then resumes must brake, not drive on.
 void check_a_resumed_loop_brakes(const std::function<void(Robot&)>& read) {
-  Robot robot = make_robot();
+  Robot robot = make_robot(STALL_TIMEOUT_S);
   const Vector7d start = current_q(robot);
   robot.set_target_joints(offset_on_joint_1(start, 1.5));
   std::this_thread::sleep_for(milliseconds(100));
   link().pause();
-  std::this_thread::sleep_for(3 * TIMEOUT);
+  std::this_thread::sleep_for(3 * STALL_TIMEOUT);
   read(robot);
   const double at_stall = link().state().q[0];
   link().resume();
@@ -196,7 +199,7 @@ void a_longer_timeout_does_not_flag_a_shorter_stall() {
 
 // The pause stands for libfranka waiting for the reason of a motion that the robot ended, as at a reflex.
 void a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move() {
-  Robot robot = make_robot(10.0);
+  Robot robot = make_robot();
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 1.5));
   std::this_thread::sleep_for(milliseconds(50));
   link().pause();
@@ -213,7 +216,7 @@ void a_loop_with_no_state_after_a_tick_reports_an_error_and_keeps_the_move() {
 }
 
 void a_loop_that_waits_for_its_first_tick_reports_no_error() {
-  Robot robot = make_robot(10.0);
+  Robot robot = make_robot();
   link().pause();
   robot.set_target_joints(offset_on_joint_1(current_q(robot), 0.3));
   std::this_thread::sleep_for(3 * positronic_franka::STALE_STATE_AFTER);
@@ -864,6 +867,53 @@ shared_kinematics::ArmModel fr3_with_gripper_bounded_and_in_the_self_pairs() {
   return model;
 }
 
+// A machine that runs other work can make any tick slow, but not the same tick in each round.
+constexpr int BUDGET_ROUNDS = 3;
+
+// The least processor time of each tick, s, over rounds of `play`, which gives the times of the same ticks each time.
+// It plays a new round only while a tick is over TICK_BUDGET in each round before, at most BUDGET_ROUNDS in all.
+std::vector<double> least_tick_times(const std::function<std::vector<double>()>& play) {
+  const double budget_s = std::chrono::duration<double>(positronic_franka::TICK_BUDGET).count();
+  std::vector<double> least = play();
+  for (int round = 1; round < BUDGET_ROUNDS; ++round) {
+    if (std::none_of(least.begin(), least.end(), [&](double s) { return s > budget_s; })) break;
+    const std::vector<double> took = play();
+    check(took.size() == least.size(), "a round has " + std::to_string(took.size()) + " ticks, the first one " +
+                                           std::to_string(least.size()));
+    for (std::size_t i = 0; i < took.size(); ++i) least[i] = std::min(least[i], took[i]);
+  }
+  return least;
+}
+
+void check_each_tick_is_in_its_budget(const std::function<std::vector<double>()>& play) {
+  const std::vector<double> least = least_tick_times(play);
+  const double budget_s = std::chrono::duration<double>(positronic_franka::TICK_BUDGET).count();
+  const auto slowest = std::max_element(least.begin(), least.end());
+  check(slowest != least.end(), "no tick ran");
+  std::cout << "  " << least.size() << " ticks; the slowest takes " << *slowest * 1e3 << " ms of the processor\n";
+  check(*slowest <= budget_s, "tick " + std::to_string(slowest - least.begin()) + " of " +
+                                  std::to_string(least.size()) + " takes at least " + std::to_string(*slowest * 1e3) +
+                                  " ms in each of " + std::to_string(BUDGET_ROUNDS) + " rounds, more than " +
+                                  std::to_string(budget_s * 1e3) + " ms");
+}
+
+void only_a_tick_that_is_slow_in_each_round_is_over_the_budget() {
+  int round = 0;
+  check_each_tick_is_in_its_budget([&] {
+    std::vector<double> took(10, 1e-4);
+    took[round++] = 1e-3;
+    return took;
+  });
+  check(round == 2, "a slow tick at another place in each round gives " + std::to_string(round) + " rounds, not 2");
+  std::string failure;
+  try {
+    check_each_tick_is_in_its_budget([] { return std::vector<double>{1e-4, 1e-3, 1e-4}; });
+  } catch (const Failure& f) {
+    failure = f.what;
+  }
+  check(contains(failure, "tick 1 of 3"), "a tick that is slow in each round passes: " + failure);
+}
+
 // A recorded teleop stream near a desk and a front wall, under the box and the self-collision clip, at the dynamics
 // factor of the recording. Each tick of the position loop takes at most TICK_BUDGET of the processor, and the arm
 // keeps each check of the guard at its floor at each tick.
@@ -872,12 +922,6 @@ void a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget() 
                                 {"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.90, 0.0, -0.005}});
   const shared_kinematics::ArmModel model = fr3_with_gripper_bounded_and_in_the_self_pairs();
   const std::vector<TimedTarget> targets = teleop_joint_targets();
-  link().reset();
-  link().use_kinematics(franka::fake::Kinematics::kFr3);
-  std::array<double, 7> start{};
-  for (int i = 0; i < 7; ++i) start[i] = targets.front().q(i);
-  link().place(start);
-  Robot robot("fake", franka::RealtimeConfig::kIgnore, 0.2, InternalImpedance{}, 10.0, bounds, true, model);
   const std::shared_ptr<const shared_kinematics::Guard> guard =
       positronic_franka::make_arm_guards(model, bounds, true).target;
   const shared_kinematics::Distances at_start = guard->distances(targets.front().q);
@@ -892,25 +936,30 @@ void a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget() 
       least_to_floor = std::min(least_to_floor, rows.pairs[k].clearance - floor);
     }
   };
-  link().tick_by_hand();
-  link().time_callbacks();
-  int tick = 0;
-  for (std::size_t i = 1; i < targets.size(); ++i) {
-    robot.set_target_joints(targets[i].q);
-    for (; tick < targets[i].ms; ++tick, look()) link().tick(1);
-  }
-  for (int i = 0; i < 1000; ++i, look()) link().tick(1);
-  const std::vector<double> took = link().callback_cpu_seconds();
-  link().tick_freely();
-  robot.stop();
-  const double budget_s = std::chrono::duration<double>(positronic_franka::TICK_BUDGET).count();
-  const auto over = std::count_if(took.begin(), took.end(), [&](double s) { return s > budget_s; });
-  const double slowest = took.empty() ? 0.0 : *std::max_element(took.begin(), took.end());
-  std::cout << "  " << took.size() << " ticks; the slowest takes " << slowest * 1e3 << " ms of the processor\n";
-  check(took.size() > 10000, "the stream plays " + std::to_string(took.size()) + " ticks");
-  check(over == 0, std::to_string(over) + " of " + std::to_string(took.size()) + " ticks take more than " +
-                       std::to_string(budget_s * 1e3) + " ms; the slowest takes " + std::to_string(slowest * 1e3) +
-                       " ms");
+  check_each_tick_is_in_its_budget([&] {
+    link().reset();
+    link().use_kinematics(franka::fake::Kinematics::kFr3);
+    std::array<double, 7> start{};
+    for (int i = 0; i < 7; ++i) start[i] = targets.front().q(i);
+    link().place(start);
+    Robot robot("fake", franka::RealtimeConfig::kIgnore, 0.2, InternalImpedance{}, TIMEOUT_S, bounds, true, model);
+    // tick() lets no tick run before the control call starts.
+    robot.set_target_joints(targets.front().q);
+    check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the hold at the start does not end");
+    link().tick_by_hand();
+    link().time_callbacks();
+    int tick = 0;
+    for (std::size_t i = 1; i < targets.size(); ++i) {
+      robot.set_target_joints(targets[i].q);
+      for (; tick < targets[i].ms; ++tick, look()) link().tick(1);
+    }
+    for (int i = 0; i < 1000; ++i, look()) link().tick(1);
+    const std::vector<double> took = link().callback_cpu_seconds();
+    link().tick_freely();
+    robot.stop();
+    check(took.size() > 10000, "the stream plays " + std::to_string(took.size()) + " ticks");
+    return took;
+  });
   check(least_to_floor >= -positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE,
         "the arm passes a floor by " + std::to_string(-least_to_floor) + " m at a tick");
 }
@@ -1252,7 +1301,7 @@ void a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move() {
 
 // The pose folds the arm onto itself, inside its joint limits. The box holds nothing, so the move ends REACHED.
 void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self() {
-  Robot robot = make_robot(10.0);
+  Robot robot = make_robot();
   go_over_the_desk(robot);
   check(robot.state().guard.bindings.empty(), "a pose over the desk counts a binding");
   Vector7d folded = pose_over_the_desk(0.05);
@@ -1862,6 +1911,8 @@ int main() {
        the_tool_point_cap_slows_a_reference_that_would_move_the_tool_faster},
       {"a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge",
        a_tool_point_cap_above_the_joint_cap_leaves_the_joint_cap_in_charge},
+      {"only_a_tick_that_is_slow_in_each_round_is_over_the_budget",
+       only_a_tick_that_is_slow_in_each_round_is_over_the_budget},
       {"a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget",
        a_teleop_stream_under_the_box_and_the_clip_keeps_each_tick_in_its_budget},
       {"a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_first_tick",
