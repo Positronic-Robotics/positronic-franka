@@ -45,7 +45,8 @@
   past the cap out of the reference step. The part along the side goes on, so a pad slides along a desk with the press
   at the cap. Before, the loop scaled the whole step, and the arm stopped. The cap, and the press at which it acts, do
   not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
-  the spring, as it does under the press cap.
+  the spring, as it does under the press cap. The cap reads each side alone: with a pad on a desk and against a wall
+  at once, a simulation gives 15.9 N on the desk at a cap of 10 N, and 14.5 N before.
 - `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
   `position_press_cap` that each arm shares.
 
