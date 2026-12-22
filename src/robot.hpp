@@ -38,6 +38,7 @@
 #include "pose_ik.hpp"
 #include "trajectory_generator.hpp"
 #include "arm_guards.hpp"
+#include "gripper_opening.hpp"
 #include "plan_check.hpp"
 #include "reference_envelope.hpp"
 #include "thread_scheduling.hpp"
@@ -257,6 +258,11 @@ class Robot {
     std::lock_guard<std::mutex> lk(guard_mutex_);
     return workspace_bounds_;
   }
+
+  // The gripper is at opening `measured` and moves to `commanded`, 0 closed to 1 open. A hull of the arm model with
+  // offsets then meets the sides where the fingers are on that move. With no report for GRIPPER_REPORT_FRESH_FOR, it
+  // meets them at every opening. Raises std::invalid_argument for a value outside 0 to 1.
+  void set_gripper_opening(double measured, double commanded) { gripper_.report(measured, commanded); }
 
   // The move in flight, read without blocking.
   Goal goal() {
@@ -499,7 +505,8 @@ class Robot {
       st.q = to_std_array7_(q);
       return ToolKinematics{flange_pose_matrix_(st), flange_jacobian_(st)};
     };
-    return solve_pose_ik(kinematics, flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik);
+    return solve_pose_ik(kinematics, flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik,
+                         gripper_.to_commanded());
   }
 
 private:
@@ -617,8 +624,8 @@ private:
           if (plan_to_check) {
             checked_target = *plan_to_check;
             checked_goal = goal_in_flight;
-            brake_at_a_pass_(plan_check.start(*guard.target, traj), guard, plan_check, traj, checked_goal,
-                             checked_target);
+            brake_at_a_pass_(plan_check.start(*guard.target, traj, guard.motion), guard, plan_check, traj,
+                             checked_goal, checked_target);
           }
           if (guard.target && !stopping)
             step_the_plan_check_(guard, traj, plan_check, slowed_by, checked_goal, checked_target);
@@ -1078,7 +1085,7 @@ private:
     const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
     if (!guard) return {q_target, {}, std::nullopt};
     const Vector7d from = reference_now_();
-    const sk::ClipResult clip = guard->clip(from, q_target);
+    const sk::ClipResult clip = guard->clip(from, q_target, {}, gripper_.to_commanded());
     const Vector7d q = clip.q;
     if (q == q_target) return {q_target, {}, from};
     GuardedTarget out{q, clip.bound_sides, from};
@@ -1104,6 +1111,9 @@ private:
     std::uint64_t version = 0;
     // The press cap of the box, N; 0 with no bounds.
     double press_cap = 0.0;
+    // The gripper opening of this tick: from the measured to the commanded one, and the measured one alone.
+    sk::Opening motion;
+    sk::Opening measured;
     sk::Guard::Scratch scratch;
     // The distances at the measured joints of this tick, from record_deepest_.
     sk::Distances rows;
@@ -1111,8 +1121,11 @@ private:
     std::vector<double> presses;
   };
 
-  // Gives a control loop the guards of its `loop` in force when set_workspace_bounds changed them since it last looked.
+  // Gives a control loop the gripper opening of this tick, and the guards of its `loop` in force when
+  // set_workspace_bounds changed them since it last looked.
   void refresh_loop_guard_(LoopGuard& guard, ArmGuards LoopGuards::*loop) {
+    guard.motion = gripper_.to_commanded();
+    guard.measured = gripper_.measured();
     if (guards_version_.load() == guard.version) return;
     std::lock_guard<std::mutex> lk(guard_mutex_);
     guard.box = (guards_.*loop).box;
@@ -1158,14 +1171,16 @@ private:
   }
 
   // One tick of the position loop on a plan to `target` that the guard checks. Near the box the velocity scale steps,
-  // and a step plans again, so the check starts on the new plan. Then the check goes on. The loop brakes at a point of
+  // and a step plans again, so the check starts on the new plan. It also starts again when the gripper may go to an
+  // opening that it does not read. Then the check goes on. The loop brakes at a point of
   // the plan past a floor, at a step down that the planner refuses, and on a brake from a later point past a floor
   // when a brake now does not pass a floor. `slowed_by` keeps the side of the last step down. It runs
   // on each tick, also on a tick that takes a new target.
   void step_the_plan_check_(LoopGuard& guard, TrajectoryGenerator& traj, PlanCheck& plan_check,
                             std::optional<std::string_view>& slowed_by, std::uint64_t goal, const Vector7d& target) {
     if (guard.box) {
-      const VelocityStep step = velocity_step_near(*guard.box, traj, TrajectoryGenerator::NOMINAL_DT, guard.scratch);
+      const VelocityStep step = velocity_step_near(*guard.box, traj, TrajectoryGenerator::NOMINAL_DT, guard.scratch,
+                                                   guard.motion);
       if (step.slowest) slowed_by = step.slowest;
       const std::uint64_t plan = traj.plan_number();
       const bool planned = step.scale == traj.velocity_scale() || traj.set_velocity_scale(step.scale);
@@ -1178,9 +1193,13 @@ private:
         return;
       }
       if (planned && traj.plan_number() != plan) {
-        brake_at_a_pass_(plan_check.start(*guard.target, traj), guard, plan_check, traj, goal, target);
+        brake_at_a_pass_(plan_check.start(*guard.target, traj, guard.motion), guard, plan_check, traj, goal, target);
         return;
       }
+    }
+    if (traj.active() && !plan_check.covers(guard.motion)) {
+      brake_at_a_pass_(plan_check.start(*guard.target, traj, guard.motion), guard, plan_check, traj, goal, target);
+      return;
     }
     if (!plan_check.pending(traj)) return;
     brake_at_a_pass_(plan_check.step(*guard.target, traj), guard, plan_check, traj, goal, target);
@@ -1206,7 +1225,7 @@ private:
   // Keeps, per side, the deepest pass of a bounded part past its floor in the box of the bounds at the measured joints.
   void record_deepest_(LoopGuard& guard, const Vector7d& q) {
     if (!guard.depth) return;
-    guard.depth->distances(q, guard.scratch, guard.rows);
+    guard.depth->distances(q, guard.scratch, guard.rows, {}, guard.measured);
     std::lock_guard<std::mutex> lk(guard_mutex_);
     if (guards_version_.load() != guard.version) return;
     for (const sk::PlaneDistance& row : guard.rows.planes)
@@ -1221,7 +1240,7 @@ private:
     if (!(dt > 0.0)) return next;
     const sk::Guard& box = *guard.box;
     const Vector7d step = next - ref;
-    const sk::ScaleBound scale = box.speed_scale(ref, step, dt, guard.scratch);
+    const sk::ScaleBound scale = box.speed_scale(ref, step, dt, guard.scratch, {}, guard.motion);
     if (!(scale.s < 1.0)) return next;
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
@@ -1420,6 +1439,8 @@ private:
   const bool clip_joint_targets_self_collision_;
   // The arm that the guards check: the model given at the start, or fr3_arm_model().
   const sk::ArmModel arm_model_;
+  // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.
+  GripperOpening gripper_;
   // The guard: the workspace bounds, its core guards, what it did, and the target it let through. Written only at
   // rest or by the caller of set_target_joints.
   std::mutex guard_mutex_;

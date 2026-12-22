@@ -176,11 +176,12 @@ struct PoseIkAnswer {
 // Joints that put the tool as close as the bounds allow to `target_pose_wxyz` (tx, ty, tz, qw, qx, qy, qz).
 // Each joint stays within `max_step` of q0 and within the joint limits of `guard`, which are those of in_ik_joint_box.
 // The solve is that of sk::ReachSolver on the tool of `kinematics`; then the move from q0, or from its nearest point
-// within the limits, stops at the clip of `guard`. Raises std::invalid_argument when q0 is more than `max_step` outside
-// the FR3 limits.
+// within the limits, stops at the clip of `guard`. The gripper is at `opening` all the while. Raises
+// std::invalid_argument when q0 is more than `max_step` outside the FR3 limits.
 template <typename Kinematics>
 PoseIkAnswer solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vector7d>& target_pose_wxyz,
-                           const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard) {
+                           const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard,
+                           const sk::Opening& opening = {}) {
   for (int i = 0; i < 7; ++i)  // NaN fails the comparison too
     if (!(q0(i) - max_step <= FR3_JOINT_UPPER_LIMITS[i] && q0(i) + max_step >= FR3_JOINT_LOWER_LIMITS[i]))
       throw std::invalid_argument("no joints are within max_step of q0 and inside the FR3 limits");
@@ -193,11 +194,12 @@ PoseIkAnswer solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const 
       Eigen::Translation3d(target_pose_wxyz.head<3>()) *
       Eigen::Quaterniond(target_pose_wxyz(3), target_pose_wxyz(4), target_pose_wxyz(5), target_pose_wxyz(6))
           .normalized();
-  const sk::ReachResult reach = solver.solve(target, q0, [&](const Eigen::VectorXd& q) {
+  const auto tool_at = [&](const Eigen::VectorXd& q) {
     const ToolKinematics tool = kinematics(Vector7d(q));
     return sk::ToolState{Eigen::Isometry3d(tool.pose), tool.jacobian};
-  });
-  const sk::ClipResult clip = guard.clip(reach.start, reach.q);
+  };
+  const sk::ReachResult reach = solver.solve(target, q0, tool_at, opening);
+  const sk::ClipResult clip = guard.clip(reach.start, reach.q, {}, opening);
   PoseIkAnswer answer{clip.q, {}};
   answer.held_by.insert(reach.bound_sides.begin(), reach.bound_sides.end());
   answer.held_by.insert(clip.bound_sides.begin(), clip.bound_sides.end());

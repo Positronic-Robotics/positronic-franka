@@ -8,6 +8,13 @@
   more than 1 mm (with 1 m per rad) short of the pose. A pose out of reach, or at a joint limit, names none.
 - `Robot.set_target_joints(..., held_by=...)` takes those names with the joints. A move that a side holds ends
   `BOUNDED`. A name that is neither a side of the bounds nor `self` raises `ValueError`.
+- `Robot.set_gripper_opening(measured, commanded)` reports the gripper opening, 0 closed to 1 open. A part of
+  `arm_model` with a hull now meets the sides of the box at the lowest corner of its hull, and a finger hull with
+  offsets at the openings from `measured` to `commanded`. So a close command counts as closed at once: from then on no
+  target, plan and IK answer takes the closed fingertips past a side. A report holds for 0.25 s. With no report in
+  force, the guard holds the fingers at every opening. `State.guard.deepest` and the press cap read the measured opening
+  alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
+  0.1.12 moves as before.
 
 ### Changed
 - **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
