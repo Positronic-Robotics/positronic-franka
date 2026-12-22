@@ -72,7 +72,7 @@ jobs:
       - name: Install Eigen
         run: .github/scripts/install-eigen.sh
 
-      # The trajectory generator needs Eigen and the vendored Ruckig, so this test runs without libfranka.
+      # The trajectory generator needs Eigen and the vendored Ruckig, so its tests run without libfranka.
       # Ruckig needs C++20 and is built without the warning flags.
       - name: Run the trajectory generator tests
         run: |
@@ -83,13 +83,17 @@ jobs:
             -isystem /usr/include/eigen3 \
             tests/test_trajectory_generator.cpp *.o -o test_trajectory_generator
           ./test_trajectory_generator
+          g++ -std=c++20 -Wall -Wextra -Werror -I src -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_plan_ahead.cpp *.o -o test_plan_ahead
+          ./test_plan_ahead
 
   control-loop-watch:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # The watch uses only the standard library and drives a fake control loop, so this test runs without libfranka.
+      # The watch uses only the standard library and drives a fake control loop, so its tests run without libfranka.
       - name: Run the control loop watch tests
         run: |
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -I src tests/test_control_loop_watch.cpp -o test_control_loop_watch
@@ -106,7 +110,7 @@ jobs:
       - name: Fetch the shared kinematics core
         run: .github/scripts/fetch-shared-kinematics.sh
 
-      # The workspace box and its guards need Eigen and the shared kinematics core, so this test runs without libfranka.
+      # The workspace box and its guards need Eigen and the shared kinematics core, so its tests run without libfranka.
       - name: Run the workspace bounds tests
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -I src -I shared-kinematics/include -isystem /usr/include/eigen3 \
