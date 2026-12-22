@@ -352,7 +352,7 @@ void the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side() {
 }
 
 // A close over a desk with a side so near over the fingertip that no move makes room at both.
-void a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm() {
+void a_close_with_no_move_that_makes_room_at_every_side_moves_the_arm_only_once_one_does() {
   const double height = tip_height(hand_down(), 0.0) + 0.013;
   const double under = height + 0.010;
   sk::ArmModel model = fr3_with_a_fingertip();
@@ -366,7 +366,27 @@ void a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm() 
               false, model);
   robot.set_gripper_opening(1.0, 0.0);
   check(!robot.make_room_for_the_gripper(), "a close with no room between the desk and the shelf moves the arm");
+  robot.set_workspace_bounds(
+      WorkspaceBounds({{"desk", sk::SideKind::kSurface, Eigen::Vector3d::UnitZ(), -height, 0.0, 0.0}}));
+  robot.set_gripper_opening(0.0, 0.0);
+  check(robot.make_room_for_the_gripper(), "the closed gripper gets no room once the shelf is gone");
   robot.stop();
+}
+
+// The elbow holds the wrist as far from the shoulder as it goes, and the closed fingertip points back at the shoulder,
+// 13 mm past a side. Only a wrist farther out would make room.
+void a_close_whose_room_is_out_of_reach_gives_no_joints() {
+  Vector7d stretched;
+  stretched << 0.0, 1.0, 0.0, -0.467, 0.0, 0.209, 0.0;
+  const Eigen::Matrix4d flange = fr3_flange(stretched).pose;
+  const Eigen::Vector3d out = -flange.block<3, 1>(0, 2);
+  const Eigen::Vector3d tip = flange.block<3, 1>(0, 3) - 0.155 * out;
+  sk::ArmModel model = fr3_with_a_fingertip();
+  for (sk::Body& body : model.bodies) body.in_planes = body.capsule.name == "tip";
+  const sk::Guard guard(model, {{"side", sk::SideKind::kSurface, out, -out.dot(tip) - 0.013, 0.0, 0.0}},
+                        positronic_franka::fr3_guard_params());
+  check(!positronic_franka::room_for_a_close(fr3_flange, guard, stretched, sk::Opening(1.0), sk::Opening(1.0, 0.0)),
+        "a move that ends short of the room counts as room");
 }
 
 }  // namespace
@@ -392,8 +412,9 @@ int main() {
        a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm},
       {"the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side",
        the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side},
-      {"a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm",
-       a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm},
+      {"a_close_with_no_move_that_makes_room_at_every_side_moves_the_arm_only_once_one_does",
+       a_close_with_no_move_that_makes_room_at_every_side_moves_the_arm_only_once_one_does},
+      {"a_close_whose_room_is_out_of_reach_gives_no_joints", a_close_whose_room_is_out_of_reach_gives_no_joints},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

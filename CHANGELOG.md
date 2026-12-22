@@ -15,8 +15,8 @@
   hand takes the shortest move that makes room at every side, and keeps its rotation. The arm is at rest with no move in
   flight and each measured joint speed below 0.05 rad/s. A call while the arm moves commands nothing and keeps the
   openings, so the next call at rest makes the room, also when the gripper has closed by then. The call commands no move
-  with no report in force, or when no move makes room at every side. The arm of a caller that does not call it does not
-  move.
+  with no report in force. When no joints make room at every side, it commands no move and keeps the openings. A target
+  that the caller sends during the move takes its place. The arm of a caller that does not call it does not move.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the

@@ -265,9 +265,9 @@ class Robot {
   void set_gripper_opening(double measured, double commanded) { gripper_.report(measured, commanded); }
 
   // Commands a move off the sides at an arm at rest, when a gripper move takes a part past its floor: the move of the
-  // last report, and each one since the last call that found the arm at rest. So call it after each report. The flange
-  // keeps its rotation. Returns whether it commands one: not with no report in force, with room for the gripper, or
-  // when no move makes room at every side.
+  // last report, and each one since the last call at rest that found or made room. So call it after each report. The
+  // flange keeps its rotation. Returns whether it commands one: not with no report in force, with room for the gripper,
+  // or when no joints make room at every side.
   bool make_room_for_the_gripper() {
     std::lock_guard<std::mutex> lk(room_mutex_);
     const GripperOpening::Clock::time_point now = GripperOpening::Clock::now();
@@ -281,11 +281,17 @@ class Robot {
       openings_since_rest_ = before;
       return false;
     }
-    openings_since_rest_.reset();
+    const Vector7d rest = reference_now_();
     const std::optional<Vector7d> room =
-        room_for_a_close(flange_kinematics_(), *guard, reference_now_(), before, gripper_.to_commanded(now));
-    if (room) set_target_joints(*room);
-    return room.has_value();
+        room_for_a_close(flange_kinematics_(), *guard, rest, before, gripper_.to_commanded(now));
+    if (!room) {
+      openings_since_rest_ = before;
+      return false;
+    }
+    openings_since_rest_.reset();
+    if (*room == rest) return false;
+    set_target_joints(*room);
+    return true;
   }
 
   // The move in flight, read without blocking.
@@ -1430,7 +1436,7 @@ private:
   const sk::ArmModel arm_model_;
   // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.
   GripperOpening gripper_;
-  // The measured openings since the last make_room_for_the_gripper that found the arm at rest; empty for none.
+  // The measured openings since the last make_room_for_the_gripper at rest that found or made room; empty for none.
   std::mutex room_mutex_;
   std::optional<sk::Opening> openings_since_rest_;
   // The guard: the workspace bounds, its core guards, what it did, and the target it let through. Written only at
