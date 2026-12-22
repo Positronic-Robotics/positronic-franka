@@ -29,6 +29,8 @@ constexpr int PLAN_CHECK_SAMPLES = 16;
 constexpr int PLAN_CHECK_BRAKES = 4;
 // The measured opening of a gripper that stands still moves by less than this.
 constexpr double OPENING_TOLERANCE = 0.02;
+// The check reads the hull of a part only nearer than this to a side, m, and the capsule that holds it farther away.
+constexpr double PLAN_CHECK_HULL_BAND = 0.02;
 
 // Where the plan check finds a bounded part past its floor at a side, or two links closer than the clearance.
 struct PlanPass {
@@ -127,7 +129,7 @@ class PlanCheck {
     out.planned = traj.for_each_brake_pose(t, PLAN_CHECK_SPACING_S, [&](const std::array<double, 7>& pose) {
       const Vector7d q = Eigen::Map<const Vector7d>(pose.data());
       if (read && rate.dot((q - *read).cwiseAbs()) < margin) return true;
-      guard.check_values(q, scratch_, values_, {}, opening_);
+      guard.check_values(q, scratch_, values_, {}, opening_, PLAN_CHECK_HULL_BAND);
       out.side = floor_passed_(values_);
       if (out.side) return false;
       read = q;
@@ -140,7 +142,7 @@ class PlanCheck {
   std::optional<PlanPass> check_next_point_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_point_ = std::min(next_point_ + PLAN_CHECK_SPACING_S, traj.duration());
     const std::array<double, 7> point = traj.position_at(next_point_);
-    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_, {}, opening_);
+    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_, {}, opening_, PLAN_CHECK_HULL_BAND);
     if (std::optional<std::string_view> side = floor_passed_(values_)) return PlanPass{*side, false};
     return std::nullopt;
   }
