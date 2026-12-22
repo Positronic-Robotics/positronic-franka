@@ -130,7 +130,8 @@ class WorkspaceBounds {
 // What the guard did since the last set_workspace_bounds, or since the start of the Robot.
 struct GuardReport {
   // Per side, and SELF_COLLISION_KEY for the self pairs: how many targets the box, or the arm itself, kept the arm
-  // short of. A target counts once at a side, whether the IK, the clip of the target or a brake held it there.
+  // short of. A target counts once at a side, whether the IK, the clip of the target or a brake held it there. Each
+  // set_target_joints call is a target, also with the joints of the last one.
   std::map<std::string, std::uint64_t> bindings;
   // Per side: how many control-loop ticks that side slowed. The torque loop counts the side that slowed the reference
   // most; the position loop counts the side of its last step down while its velocity scale is below 1.
@@ -160,9 +161,15 @@ class GuardCounts {
     peak_press_.assign(keys_.size(), 0.0);
   }
 
-  // Starts a new target. Each key counts at most one binding of a target.
-  void start_target() { holds_.start_command(); }
-  void count_binding(std::string_view key) {
+  // Puts the target of the goal `goal` in force, until the next call. Each key counts at most one binding of a target.
+  void start_target(std::uint64_t goal) {
+    goal_in_force_ = goal;
+    holds_.start_command();
+  }
+
+  // Counts a binding of the goal `goal`; none when another target replaced its target.
+  void count_binding(std::uint64_t goal, std::string_view key) {
+    if (goal != goal_in_force_) return;
     if (key == SELF_COLLISION_KEY)
       holds_.hold_at_self();
     else
@@ -206,6 +213,7 @@ class GuardCounts {
 
   std::vector<std::string> keys_;
   shared_kinematics::HoldCount holds_;
+  std::uint64_t goal_in_force_ = 0;
   std::vector<std::uint64_t> slowed_ticks_;
   std::vector<double> deepest_;
   std::vector<std::uint64_t> pressed_ticks_;

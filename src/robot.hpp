@@ -390,9 +390,9 @@ class Robot {
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
       committed_target_ = guarded.q;
-      guard_counts_.start_target();
-      for (const std::string& key : held_by) guard_counts_.count_binding(key);
-      for (const std::string& key : guarded.bound) guard_counts_.count_binding(key);
+      guard_counts_.start_target(goal_id);
+      for (const std::string& key : held_by) guard_counts_.count_binding(goal_id, key);
+      for (const std::string& key : guarded.bound) guard_counts_.count_binding(goal_id, key);
     }
     {
       std::lock_guard<std::mutex> lk(target_mutex_);
@@ -566,6 +566,7 @@ private:
          guard = LoopGuard{},
          plan_check = PlanCheck{},
          slowed_by = std::optional<std::string_view>{},
+         checked_goal = std::uint64_t{0},  // the goal of checked_target, also after it settles
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
                                                        franka::Duration period) mutable -> franka::JointPositions {
           const ControlLoopWatch::Tick ticking(loop_watch_);
@@ -615,11 +616,12 @@ private:
           }
           if (plan_to_check) {
             checked_target = *plan_to_check;
-            brake_at_a_pass_(plan_check.start(*guard.target, traj), guard, plan_check, traj, goal_in_flight,
+            checked_goal = goal_in_flight;
+            brake_at_a_pass_(plan_check.start(*guard.target, traj), guard, plan_check, traj, checked_goal,
                              checked_target);
           }
           if (guard.target && !stopping)
-            step_the_plan_check_(guard, traj, plan_check, slowed_by, goal_in_flight, checked_target);
+            step_the_plan_check_(guard, traj, plan_check, slowed_by, checked_goal, checked_target);
 
           auto pos = traj.step(period.toSec());
 
@@ -707,6 +709,7 @@ private:
         [&, this,
          first = true,
          goal_in_flight = std::uint64_t{0},
+         target_goal = std::uint64_t{0},  // the goal of `target`, also after it settles
          elapsed_s = 0.0,
          deadline_s = 0.0,
          stopping = false,
@@ -744,7 +747,7 @@ private:
               std::lock_guard<std::mutex> lk(target_mutex_);
               target = target_q_;
               checked_from = target_from_;
-              goal_in_flight = std::exchange(target_goal_id_, 0);
+              target_goal = goal_in_flight = std::exchange(target_goal_id_, 0);
               elapsed_s = 0.0;
               deadline_s = std::exchange(target_deadline_s_, 0.0);
               has_target_.store(false);
@@ -764,7 +767,7 @@ private:
             line_check.start(*guard.target, ref, target);
           if (guard.target && line_check.pending() && line_check.step(*guard.target, PLAN_CHECK_SAMPLES)) {
             const Vector7d stop = line_check.checked_point();
-            end_the_move_short_(goal_in_flight, target, stop, SELF_COLLISION_KEY, guard.version);
+            end_the_move_short_(target_goal, target, stop, SELF_COLLISION_KEY, guard.version);
             target = stop;
           }
 
@@ -1122,7 +1125,7 @@ private:
 
   // Ends the move `goal` to `target` short at `stop`: the goal ends BOUNDED where it would end REACHED, and the
   // committed target becomes `stop` while it is still `target`. A guard of generation `version` that ends it at `side`,
-  // or at SELF_COLLISION_KEY, counts a binding there.
+  // or at SELF_COLLISION_KEY, counts a binding there while the target of `goal` is in force.
   void end_the_move_short_(std::uint64_t goal, const Vector7d& target, const Vector7d& stop,
                            std::optional<std::string_view> side = std::nullopt, std::uint64_t version = 0) {
     {
@@ -1130,7 +1133,7 @@ private:
       if (goal != 0 && goal_id_ == goal && goal_status_ == GoalStatus::IN_FLIGHT) goal_bounded_ = true;
     }
     std::lock_guard<std::mutex> lk(guard_mutex_);
-    if (side && guards_version_.load() == version) guard_counts_.count_binding(*side);
+    if (side && guards_version_.load() == version) guard_counts_.count_binding(goal, *side);
     if (committed_target_ == target) committed_target_ = stop;
   }
 

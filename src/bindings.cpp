@@ -228,7 +228,8 @@ PYBIND11_MODULE(_franka, m) {
           [](const positronic_franka::State& s) { return s.guard.bindings; },
           "Per side, and 'self' for the self pairs: how many targets the box, or the arm itself, kept the arm short "
           "of, since the last set_workspace_bounds or the start of the Robot. A target counts once at a side, whether "
-          "the IK (the held_by of set_target_joints), the clip of the target or a brake held it there")
+          "the IK (the held_by of set_target_joints), the clip of the target or a brake held it there. Each "
+          "set_target_joints call is a target, also with the joints of the last one")
       .def_property_readonly(
           "slowed_ticks",
           [](const positronic_franka::State& s) { return s.guard.slowed_ticks; },

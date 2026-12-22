@@ -948,6 +948,8 @@ void a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_firs
   check(made == 0, std::to_string(tick) + " ticks of the stream make " + std::to_string(made) + " allocations");
 }
 
+using Bindings = std::map<std::string, std::uint64_t>;
+
 // A move toward `first`, then after `ticks` a move toward `second`, on the hand-ticked fake, with `bounds` and the
 // self-collision clip when `clip_self`.
 struct Retarget {
@@ -961,6 +963,7 @@ struct Retarget {
 struct RetargetRun {
   positronic_franka::Goal goal;
   positronic_franka::State state;
+  Bindings first_bindings;  // the bindings before the second move
   // The committed target of the second move, as set_target_joints gave it.
   Vector7d second_committed;
   // The least, over the ticks, of a check of the guard above its floor: its floor, or its value at the start when
@@ -991,6 +994,7 @@ RetargetRun run_retarget(const Retarget& r) {
   link().tick_by_hand();
   robot.set_target_joints(r.first);
   for (int i = 0; i < r.ticks; ++i, look()) link().tick(1);
+  run.first_bindings = robot.state().guard.bindings;
   robot.set_target_joints(r.second);
   run.second_committed = *robot.state().committed_target;
   for (int i = 0; i < 20000 && robot.goal().status == GoalStatus::IN_FLIGHT; ++i, look()) link().tick(1);
@@ -1013,9 +1017,9 @@ void a_retarget_whose_plan_brings_two_links_too_close_brakes_and_ends_bounded() 
       0.63539928011235092, 1.334850696122557;
   const RetargetRun run = run_retarget({std::nullopt, true, first, second, 258});
   check(run.goal.status == GoalStatus::BOUNDED, "the retarget does not end BOUNDED: " + run.goal.reason);
-  check(run.state.guard.bindings.count(positronic_franka::SELF_COLLISION_KEY) &&
-            run.state.guard.bindings.at(positronic_franka::SELF_COLLISION_KEY) >= 1,
-        "the brake is not counted at self-collision");
+  check(run.first_bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 1}}, "the first move is not one binding");
+  check(run.state.guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 2}},
+        "the clip and the brake of the second move are not one binding");
   check(*run.state.committed_target != run.second_committed, "the committed target is not where the brake stops");
   check((run.state.q - *run.state.committed_target).cwiseAbs().maxCoeff() < 1e-9,
         "the arm does not rest at the committed target");
@@ -1136,8 +1140,6 @@ void go_over_the_desk(Robot& robot) {
   check((flange_pose_at(robot.state().q) - pose_over_the_desk(0.05)).head<3>().norm() < 1e-3, "the arm is not there");
 }
 
-using Bindings = std::map<std::string, std::uint64_t>;
-
 // The IK keeps the gripper above its floor, so the guard passes the answer whole.
 void each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded() {
   Robot robot = make_bounded_robot(WorkspaceBounds(desk_at_the_base()), InternalImpedance{}, false, 10.0);
@@ -1162,6 +1164,39 @@ void a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding() {
   const auto st = robot.state();
   check(*st.committed_target != target, "the clip does not cut the target");
   check(st.guard.bindings == Bindings{{"front", 1}}, "one target is not one binding");
+  robot.stop();
+}
+
+// Each call is a target: with the joints of the last one, with other joints, and with no tick of the loop between.
+void each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding() {
+  Robot robot = make_bounded_robot(a_front_wall());
+  const Vector7d start = current_q(robot), past_the_wall = leaning_forward(start);
+  robot.set_target_joints(start);
+  link().tick_by_hand();
+  const auto bindings = [&] { return robot.state().guard.bindings; };
+  for (std::uint64_t n = 1; n <= 5; ++n) {
+    robot.set_target_joints(past_the_wall);
+    check(bindings() == Bindings{{"front", n}}, "an equal target is not a new target");
+  }
+  robot.set_target_joints(start);
+  robot.set_target_joints(start, positronic_franka::DEFAULT_MOVE_DEADLINE_S, {"front"});
+  check(bindings() == Bindings{{"front", 6}}, "a target with the joints of the last one takes its count");
+  link().tick(50);
+  check(bindings() == Bindings{{"front", 6}}, "the ticks of one target count again");
+  link().tick_freely();
+  robot.stop();
+}
+
+void a_target_sent_again_after_a_stop_and_a_recovery_counts_again() {
+  Robot robot = make_bounded_robot(a_front_wall());
+  const Vector7d past_the_wall = leaning_forward(current_q(robot));
+  const auto bindings = [&] { return robot.state().guard.bindings; };
+  robot.set_target_joints(past_the_wall);
+  robot.stop();
+  check(robot.recover_from_errors(), "the recovery fails");
+  check(bindings() == Bindings{{"front", 1}}, "a stop or a recovery changes the count");
+  robot.set_target_joints(past_the_wall);
+  check(bindings() == Bindings{{"front", 2}}, "the target after a recovery is not a new target");
   robot.stop();
 }
 
@@ -1222,6 +1257,9 @@ void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_s
   check(robot.state().guard.bindings.empty(), "a pose over the desk counts a binding");
   Vector7d folded = pose_over_the_desk(0.05);
   folded.head<3>() << 0.05, 0.0, 0.10;
+  // The first solve runs out of its steps on the way to the fold, so it names no hold.
+  move_to_pose(robot, folded);
+  check(robot.state().guard.bindings.empty(), "a solve still on its way counts a binding");
   for (int i = 0; i < 20; ++i) check(move_to_pose(robot, folded) == GoalStatus::REACHED, "a held move ends BOUNDED");
   check((flange_pose_at(robot.state().q) - folded).head<3>().norm() > 0.02, "the arm reaches the folded pose");
   check(robot.state().guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 20}},
@@ -1774,6 +1812,10 @@ int main() {
        the_ik_keeps_the_parts_inside_the_wall_and_moves_toward_the_target},
       {"each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded",
        each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded},
+      {"each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding",
+       each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding},
+      {"a_target_sent_again_after_a_stop_and_a_recovery_counts_again",
+       a_target_sent_again_after_a_stop_and_a_recovery_counts_again},
       {"a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding",
        a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding},
       {"a_pose_out_of_reach_that_no_side_limits_counts_no_binding",
