@@ -30,16 +30,13 @@ using positronic_franka::clamp_to_ik_limits;
 using positronic_franka::FR3_JOINT_LOWER_LIMITS;
 using positronic_franka::FR3_JOINT_UPPER_LIMITS;
 using positronic_franka::FR3_SELF_COLLISION_PAIRS;
-using positronic_franka::IK_DAMPING_SINGULAR_VALUE;
 using positronic_franka::IK_JOINT_UPPER_LIMITS;
 using positronic_franka::IK_MAX_JOINT_STEP;
 using positronic_franka::IK_POSTURE_JOINTS;
 using positronic_franka::IK_POSTURE_PULL_PER_COMMAND;
 using positronic_franka::IK_SELF_COLLISION_CLEARANCE;
 using positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE;
-using positronic_franka::IK_SELF_COLLISION_PUSH_CLEARANCE;
 using positronic_franka::Matrix7d;
-using positronic_franka::minimize_on_box;
 using positronic_franka::nullspace_projector;
 using positronic_franka::point_jacobian;
 using positronic_franka::pose_error;
@@ -71,40 +68,11 @@ std::pair<double, double> miss(const Vector7d& q, const Vector7d& target) {
   return {e.head<3>().norm() * 1e3, e.tail<3>().norm() * 180.0 / kPi};
 }
 
+const double IK_DAMPING_SINGULAR_VALUE = shared_kinematics::ReachParams{}.damping_singular_value;
+const double IK_SELF_COLLISION_PUSH_CLEARANCE =
+    IK_SELF_COLLISION_CLEARANCE + shared_kinematics::ReachParams{}.self_push_band;
+
 Vector7d posture() { return Eigen::Map<const Vector7d>(IK_POSTURE_JOINTS.data()); }
-
-void minimize_on_box_meets_the_optimality_conditions() {
-  std::mt19937 rng(7);
-  std::uniform_real_distribution<double> u(-1.0, 1.0);
-  for (int trial = 0; trial < 500; ++trial) {
-    Matrix7d M;
-    for (int i = 0; i < 49; ++i) M(i) = u(rng);
-    const Matrix7d H = M * M.transpose() + 1e-3 * Matrix7d::Identity();
-    Vector7d g, lo, hi;
-    for (int i = 0; i < 7; ++i) {
-      g(i) = 3.0 * u(rng);
-      lo(i) = -std::abs(u(rng));
-      hi(i) = trial % 10 == 0 ? 0.0 : std::abs(u(rng));
-    }
-    const Vector7d d = minimize_on_box(H, g, lo, hi);
-    const Vector7d grad = H * d + g;
-    for (int i = 0; i < 7; ++i) {
-      check(d(i) >= lo(i) - 1e-12 && d(i) <= hi(i) + 1e-12, "the solution is inside the box");
-      const bool at_lower = d(i) <= lo(i) + 1e-12, at_upper = d(i) >= hi(i) - 1e-12;
-      const bool stationary = (at_lower && grad(i) >= -1e-8) || (at_upper && grad(i) <= 1e-8) ||
-                              std::abs(grad(i)) < 1e-8;
-      check(stationary, "no joint can lower the cost by moving inside the box");
-    }
-  }
-}
-
-void minimize_on_box_without_an_active_bound_is_the_newton_step() {
-  Matrix7d H = Matrix7d::Identity();
-  H(0, 1) = H(1, 0) = 0.3;
-  const Vector7d g = Vector7d::LinSpaced(-0.5, 0.5);
-  const Vector7d d = minimize_on_box(H, g, Vector7d::Constant(-10.0), Vector7d::Constant(10.0));
-  check((d + H.llt().solve(g)).norm() < 1e-12, "a wide box returns -H^-1 g");
-}
 
 void a_nearby_pose_away_from_a_singularity_is_reached_within_0_1_mm_and_0_1_deg() {
   std::mt19937 rng(11);
@@ -114,7 +82,7 @@ void a_nearby_pose_away_from_a_singularity_is_reached_within_0_1_mm_and_0_1_deg(
     Vector7d q_target = q0;
     for (int i = 0; i < 7; ++i) q_target(i) += u(rng);
     const Vector7d target = pose_wxyz(fr3_flange(q_target).pose);
-    const auto [mm, deg] = miss(solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP), target);
+    const auto [mm, deg] = miss(solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP).q, target);
     check(mm < 0.1 && deg < 0.1, "miss " + std::to_string(mm) + " mm, " + std::to_string(deg) + " deg");
   }
 }
@@ -170,7 +138,7 @@ void every_joint_stays_within_the_step_bound_and_the_fr3_limits() {
       q_target(i) = q0(i) + u(rng);
     }
     const double step = trial % 2 == 0 ? IK_MAX_JOINT_STEP : 0.05;
-    const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q_target).pose), q0, step);
+    const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q_target).pose), q0, step).q;
     check(((q - q0).cwiseAbs().array() <= step + 1e-12).all(), "a joint stepped past the bound");
     check((q.array() >= lower.array()).all() && (q.array() <= upper.array()).all(), "a joint left its limits");
   }
@@ -206,7 +174,7 @@ void an_infinite_step_bound_leaves_only_the_ik_limits() {
   check(!refuses_step(INFINITY), "an infinite step was refused");
   const Vector7d q0 = posture();
   const Vector7d q_target = q0 + Vector7d::Constant(0.8);
-  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q_target).pose), q0, INFINITY);
+  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q_target).pose), q0, INFINITY).q;
   check((q - q0).cwiseAbs().maxCoeff() > IK_MAX_JOINT_STEP, "a joint was held to the default step");
   check((q.array() >= limit(FR3_JOINT_LOWER_LIMITS).array()).all() &&
             (q.array() <= limit(IK_JOINT_UPPER_LIMITS).array()).all(),
@@ -217,7 +185,7 @@ void a_zero_step_bound_holds_every_joint() {
   check(!refuses_step(0.0), "a zero step was refused");
   const Vector7d q0 = posture();
   const Vector7d target = pose_wxyz(fr3_flange(q0 + Vector7d::Constant(0.1)).pose);
-  check((solve_pose_ik(fr3_flange, target, q0, 0.0) - q0).norm() == 0.0, "a joint moved with a zero step");
+  check((solve_pose_ik(fr3_flange, target, q0, 0.0).q - q0).norm() == 0.0, "a joint moved with a zero step");
 }
 
 // Joints and the flange target (x, y, z, w, qx, qy, qz) of three teleop commands after a far reach.
@@ -237,7 +205,7 @@ std::vector<std::pair<Vector7d, Vector7d>> straight_elbow_commands() {
 
 // The joints after `commands` calls of the live IK, each from the joints of the call before.
 Vector7d follow(Vector7d q, const Vector7d& target, int commands) {
-  for (int n = 0; n < commands; ++n) q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP);
+  for (int n = 0; n < commands; ++n) q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP).q;
   return q;
 }
 
@@ -282,7 +250,7 @@ void a_measured_joint_4_above_its_ik_bound_moves_back_by_up_to_the_step() {
       Vector7d q0 = posture();
       q0(3) = j4;
       check(!refuses(q0, step), "a start with joint 4 at " + std::to_string(j4) + " was refused");
-      const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q0).pose), q0, step);
+      const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(fr3_flange(q0).pose), q0, step).q;
       const double highest = std::max(IK_JOINT_UPPER_LIMITS[3], j4 - step);
       check(q(3) >= j4 - step - 1e-12 && q(3) <= highest + 1e-12,
             "joint 4 went from " + std::to_string(j4) + " to " + std::to_string(q(3)) + " with a step of " +
@@ -317,7 +285,7 @@ void from_a_straight_elbow_most_bent_elbow_targets_are_reached_along_a_path() {
       const Eigen::Quaterniond r = qa.slerp(s, qb);
       Vector7d target;
       target << (1 - s) * a.head<3>() + s * b.head<3>(), r.w(), r.x(), r.y(), r.z();
-      q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP);
+      q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP).q;
     }
     const auto [mm, deg] = miss(q, b);
     if (mm < 1.0 && deg < 0.5) ++reached;
@@ -353,7 +321,7 @@ void near_a_singularity_the_weak_direction_gain_is_at_most_one_over_the_threshol
 
   // A small tool twist along the weak left singular vector.
   const double eps = 0.002;
-  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(twisted(k.pose, eps * weak_twist)), q0, IK_MAX_JOINT_STEP);
+  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(twisted(k.pose, eps * weak_twist)), q0, IK_MAX_JOINT_STEP).q;
 
   const double weak_move = std::abs(weak_joints.dot(q - q0));
   const double S0 = IK_DAMPING_SINGULAR_VALUE;
@@ -375,7 +343,7 @@ void near_a_singularity_the_damping_keeps_a_wrist_command_inside_the_step_bound(
   // A 1.7 deg command along the weak direction: the exact answer moves the wrist eps / s, 0.70 rad.
   const double eps = 0.03;
   check(eps / s > IK_MAX_JOINT_STEP, "the exact answer needs more than the step bound");
-  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(twisted(k.pose, eps * weak_twist)), q0, IK_MAX_JOINT_STEP);
+  const Vector7d q = solve_pose_ik(fr3_flange, pose_wxyz(twisted(k.pose, eps * weak_twist)), q0, IK_MAX_JOINT_STEP).q;
   check((q - q0).cwiseAbs().maxCoeff() < IK_MAX_JOINT_STEP - 0.05, "the step bound is not what holds the move");
   check(std::abs(weak_joints.dot(q - q0)) <= eps / IK_DAMPING_SINGULAR_VALUE,
         "the weak-direction move exceeds the change over the threshold");
@@ -392,7 +360,7 @@ void the_move_pulls_the_posture_along_the_null_space_and_keeps_the_tool() {
   const Vector7d n0 = null_direction(q0);
   const Vector7d target = pose_wxyz(fr3_flange(q0).pose);
 
-  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP);
+  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP).q;
   const double expected = -IK_POSTURE_PULL_PER_COMMAND * n0.dot(q0 - home);
   check(std::abs(n0.dot(q - q0) - expected) < 0.05 * std::abs(expected), "the null-space pull is 2 % of the offset");
   const auto [mm, deg] = miss(q, target);
@@ -602,7 +570,7 @@ void the_move_to_a_pose_whose_joints_are_too_close_keeps_the_self_collision_clea
   const Vector7d q0 = towards_the_folded_elbow(0.84);
   const Vector7d target = pose_wxyz(fr3_flange(shoulder_back_elbow_folded()).pose);
   check(clearance(q0) > IK_SELF_COLLISION_PUSH_CLEARANCE, "the start is not clear");
-  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP);
+  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP).q;
   check(least_clearance_on_the_move(q0, q) >= IK_SELF_COLLISION_CLEARANCE - 1e-9, "the move goes inside the clearance");
   check(miss(q, target).first < miss(q0, target).first, "the answer is not nearer the target than the start");
 }
@@ -613,7 +581,7 @@ void a_pose_whose_joints_are_just_outside_the_push_clearance_is_reached_within_0
   check(c > IK_SELF_COLLISION_PUSH_CLEARANCE && c < IK_SELF_COLLISION_PUSH_CLEARANCE + 0.02,
         "the target joints are not just outside the push clearance");
   const Vector7d target = pose_wxyz(fr3_flange(q_target).pose);
-  const auto [mm, deg] = miss(solve_pose_ik(fr3_flange, target, towards_the_folded_elbow(0.84), IK_MAX_JOINT_STEP),
+  const auto [mm, deg] = miss(solve_pose_ik(fr3_flange, target, towards_the_folded_elbow(0.84), IK_MAX_JOINT_STEP).q,
                               target);
   check(mm < 0.1 && deg < 0.1, "a pose outside the push clearance is not reached");
 }
@@ -675,7 +643,7 @@ void a_start_inside_the_clearance_moves_out_and_reaches_down_to_the_target() {
   Vector7d q = shoulder_back_elbow_folded();
   check(clearance(q) < IK_SELF_COLLISION_CLEARANCE, "the start is not inside the clearance");
   for (int command = 0; command < 30; ++command) {
-    const Vector7d next = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP);
+    const Vector7d next = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP).q;
     const double least = std::min(IK_SELF_COLLISION_CLEARANCE, clearance(q));
     check(least_clearance_on_the_move(q, next) >= least - 1e-9, "a move brings the links closer than its start");
     q = next;
@@ -692,7 +660,7 @@ void from_starts_around_the_folded_elbow_the_arm_moves_out_and_reaches_down_to_t
   for (int trial = 0; trial < 12; ++trial) {
     Vector7d q = shoulder_back_elbow_folded();
     for (int i = 0; i < 7; ++i) q(i) += u(rng);
-    for (int command = 0; command < 30; ++command) q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP);
+    for (int command = 0; command < 30; ++command) q = solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP).q;
     check(miss(q, target).first < 25.0, "a start stays more than 2.5 cm from the target");
   }
 }
@@ -722,7 +690,7 @@ void a_static_command_at_the_push_clearance_does_not_alternate_between_two_postu
         "the start is not just outside the push clearance");
   std::vector<Vector7d> answers;
   for (int command = 0; command < 30; ++command) {
-    answers.push_back(solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP));
+    answers.push_back(solve_pose_ik(fr3_flange, target, q, IK_MAX_JOINT_STEP).q);
     q += 0.5 * (answers.back() - q);
   }
   for (std::size_t k = 2; k < answers.size(); ++k) {
@@ -733,14 +701,27 @@ void a_static_command_at_the_push_clearance_does_not_alternate_between_two_postu
   check((answers.back() - answers[answers.size() - 2]).cwiseAbs().maxCoeff() < 1e-3, "the answers do not settle");
 }
 
+// A robot can report calibrated kinematics, some 0.1 mm from the chain of the guard.
+void a_pose_is_reached_by_the_kinematics_of_the_robot() {
+  const auto calibrated = [](const Vector7d& q) {
+    positronic_franka::ToolKinematics tool = fr3_flange(q);
+    tool.pose.block<3, 1>(0, 3) += Eigen::Vector3d(0.0002, -0.0001, 0.0002);
+    return tool;
+  };
+  const Vector7d target = pose_wxyz(fr3_flange(posture() + Vector7d::Constant(0.05)).pose);
+  const Vector7d q = solve_pose_ik(calibrated, target, posture(), IK_MAX_JOINT_STEP).q;
+  const double miss_m = (calibrated(q).pose.block<3, 1>(0, 3) - target.head<3>()).norm();
+  check(miss_m < 5e-5, "the robot misses the pose by " + std::to_string(miss_m * 1e3) + " mm");
+}
+
 // At fr3_gripper_near_link1() the gripper is 3.6 cm from link 1, inside the arm push band but 2.6 cm above the gripper
 // clearance. A command to the flange pose there gets the answer of the IK with no gripper pair: no pair is pushed.
 void a_gripper_pair_above_its_push_band_is_not_pushed() {
   const shared_kinematics::Guard guard(fr3_with_gripper_self_pairs(), {}, positronic_franka::fr3_guard_params());
   const Vector7d q0 = fr3_gripper_near_link1();
   const Vector7d target = pose_wxyz(fr3_flange(q0).pose);
-  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP, guard);
-  const Vector7d arm_only = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP);
+  const Vector7d q = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP, guard).q;
+  const Vector7d arm_only = solve_pose_ik(fr3_flange, target, q0, IK_MAX_JOINT_STEP).q;
   check((q - arm_only).cwiseAbs().maxCoeff() < 1e-12,
         "the gripper pairs move a joint " + std::to_string((q - arm_only).cwiseAbs().maxCoeff()) + " rad");
 }
@@ -749,9 +730,6 @@ void a_gripper_pair_above_its_push_band_is_not_pushed() {
 
 int main() {
   const std::vector<std::pair<const char*, std::function<void()>>> tests = {
-      {"minimize_on_box_meets_the_optimality_conditions", minimize_on_box_meets_the_optimality_conditions},
-      {"minimize_on_box_without_an_active_bound_is_the_newton_step",
-       minimize_on_box_without_an_active_bound_is_the_newton_step},
       {"a_nearby_pose_away_from_a_singularity_is_reached_within_0_1_mm_and_0_1_deg",
        a_nearby_pose_away_from_a_singularity_is_reached_within_0_1_mm_and_0_1_deg},
       {"the_damped_ik_reaches_a_nearby_pose_within_its_tolerance",
@@ -811,6 +789,7 @@ int main() {
        from_starts_around_the_folded_elbow_the_arm_moves_out_and_reaches_down_to_the_target},
       {"a_static_command_at_the_push_clearance_does_not_alternate_between_two_postures",
        a_static_command_at_the_push_clearance_does_not_alternate_between_two_postures},
+      {"a_pose_is_reached_by_the_kinematics_of_the_robot", a_pose_is_reached_by_the_kinematics_of_the_robot},
       {"a_gripper_pair_above_its_push_band_is_not_pushed", a_gripper_pair_above_its_push_band_is_not_pushed},
   };
   int failed = 0;

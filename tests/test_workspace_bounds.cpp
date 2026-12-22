@@ -153,9 +153,12 @@ void the_report_counts_bindings_and_keeps_the_deepest_pass() {
   GuardCounts counts{WorkspaceBounds(sides)};
   check(counts.report().bindings.empty() && counts.report().slowed_ticks.empty() && counts.report().deepest.empty(),
         "a new report has an entry");
-  counts.count_binding("desk");
-  counts.count_binding("desk");
-  counts.count_binding("self");
+  counts.start_target(1);
+  counts.count_binding(1, "desk");
+  counts.count_binding(1, "desk");
+  counts.start_target(2);
+  counts.count_binding(2, "desk");
+  counts.count_binding(2, "self");
   counts.count_slowed("front");
   counts.record_depth("desk", 0.002);
   counts.record_depth("desk", 0.001);
@@ -168,13 +171,26 @@ void the_report_counts_bindings_and_keeps_the_deepest_pass() {
   counts.record_press("front", -1.0);
   const GuardReport report = counts.report();
   check(report.bindings.at("desk") == 2 && report.bindings.at("self") == 1 && report.bindings.size() == 2,
-        "the bindings are not counted per key");
+        "the bindings are not one per target and key");
   check(report.slowed_ticks.size() == 1 && report.slowed_ticks.at("front") == 1, "the slowed ticks are not counted");
   check(report.deepest.size() == 1 && report.deepest.at("desk") == 0.002,
         "the report keeps more than the deepest pass of each side");
   check(report.pressed_ticks.size() == 1 && report.pressed_ticks.at("desk") == 1, "the pressed ticks are not counted");
   check(report.peak_press.size() == 1 && report.peak_press.at("desk") == 6.0, "the report keeps more than the peak press");
-  check(refused([&] { counts.count_binding("back"); }), "a count at a side that the bounds do not have is taken");
+  check(refused([&] { counts.count_binding(2, "back"); }), "a count at a side that the bounds do not have is taken");
+}
+
+// The control loop can still check the target of goal 1 when the caller has put that of goal 2 in force.
+void a_brake_of_a_replaced_target_counts_no_binding() {
+  GuardCounts counts{WorkspaceBounds(desk_and_front())};
+  counts.start_target(1);
+  counts.count_binding(1, "desk");
+  counts.start_target(2);
+  counts.count_binding(1, "desk");
+  counts.count_binding(1, "front");
+  check(counts.report().bindings == std::map<std::string, std::uint64_t>{{"desk", 1}}, "a replaced target counts");
+  counts.count_binding(2, "front");
+  check(counts.report().bindings.at("front") == 1, "the replaced target hides the hold of the one in force");
 }
 
 shared_kinematics::ArmModel fr3_with_a_gripper_body() {
@@ -295,6 +311,7 @@ int main() {
       {"a_bad_box_is_refused", a_bad_box_is_refused},
       {"a_turned_and_moved_base_pose_is_taken", a_turned_and_moved_base_pose_is_taken},
       {"the_report_counts_bindings_and_keeps_the_deepest_pass", the_report_counts_bindings_and_keeps_the_deepest_pass},
+      {"a_brake_of_a_replaced_target_counts_no_binding", a_brake_of_a_replaced_target_counts_no_binding},
       {"with_no_bounds_and_no_clip_only_the_ik_has_a_guard_and_it_checks_the_self_pairs",
        with_no_bounds_and_no_clip_only_the_ik_has_a_guard_and_it_checks_the_self_pairs},
       {"the_self_collision_clip_checks_joint_targets_against_the_self_pairs",

@@ -20,9 +20,9 @@ namespace positronic_franka {
 
 // When the limit acts. Lower over a side than needs_reading_below, a pad goes down only with a force reading. The IK
 // stops the pads there with no limit.
-inline constexpr shared_kinematics::PressParams PRESS_PARAMS = [] {
+inline const shared_kinematics::PressParams PRESS_PARAMS = [] {
   shared_kinematics::PressParams params;
-  params.needs_reading_below = IK_PLANE_PUSH_BAND;
+  params.needs_reading_below = shared_kinematics::ReachParams{}.plane_push_band;
   return params;
 }();
 // The share of the cap that a pad gives up when it may not follow its plan down to a target that yielded.
@@ -35,8 +35,8 @@ constexpr double PRESS_SAME_TARGET = 1e-6;
 constexpr double PRESS_REST_SPEED = 1e-3;
 
 // The force, N, with which the robot presses along -n, from O_F_ext_hat_K of libfranka, in which a force of the robot
-// on its environment is positive. That wrench and `n` are in the base frame, not in the rig frame of the sides. Empty for a wrench that is not finite, and for the all-zero wrench that libfranka
-// gives near a singularity.
+// on its environment is positive. That wrench and `n` are in the base frame, not in the rig frame of the sides. Empty
+// for a wrench that is not finite, and for the all-zero wrench that libfranka gives near a singularity.
 inline std::optional<double> measured_press(const std::array<double, 6>& wrench, const Eigen::Vector3d& n) {
   const Eigen::Map<const Vector6d> w(wrench.data());
   if (!w.allFinite() || (w.array() == 0.0).all()) return std::nullopt;
@@ -69,10 +69,10 @@ class PlanPressLimit {
  public:
   explicit PlanPressLimit(const std::array<double, 7>& stiffness) : limit_(joints_(stiffness), PRESS_PARAMS) {}
 
-  // `rows` holds the distances of `box` at the measured joints `q`.
+  // `rows` holds the distances of `box` at the measured joints `q` and the gripper `opening`.
   PressTick tick(const shared_kinematics::Guard& box, const std::vector<shared_kinematics::PlaneDistance>& rows,
                  const Vector7d& q, const std::array<double, 6>& wrench, double cap, const TrajectoryGenerator& traj,
-                 shared_kinematics::Guard::Scratch& scratch) {
+                 shared_kinematics::Guard::Scratch& scratch, const shared_kinematics::Opening& opening) {
     PressTick out;
     const Vector7d ref = joints_(traj.position());
     const Vector7d end = joints_(traj.position_at(traj.duration()));
@@ -84,7 +84,7 @@ class PlanPressLimit {
     const bool yielded = ends_at(yielded_);
     std::optional<shared_kinematics::PadRise> up;
     const auto force = [&](const Eigen::Vector3d& n) { return measured_press(wrench, n); };
-    const std::vector<shared_kinematics::PadPress>& pads = limit_.read(box, rows, q, ref, force);
+    const std::vector<shared_kinematics::PadPress>& pads = limit_.read(box, rows, q, ref, force, opening);
     for (std::size_t i = 0; i < pads.size(); ++i) {
       const shared_kinematics::PadPress& pad = pads[i];
       const std::string_view side = rows[pad.row].side;
