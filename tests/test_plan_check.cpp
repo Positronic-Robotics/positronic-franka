@@ -553,12 +553,39 @@ void a_refused_brake_before_a_side_raises() {
   check(false, "a refused brake does not raise");
 }
 
+// A part keeps a side at its hull, also where the margin inside the side is wider than PLAN_CHECK_HULL_BAND: here the
+// capsule enters the margin, and the hull stays 1 cm clear of it.
+void a_plan_whose_hull_stays_outside_a_wide_margin_passes() {
+  constexpr double kMargin = 0.04, kCapsuleRadius = 0.05;
+  sk::ArmModel model = fr3_with_gripper();
+  model.self.pairs.clear();
+  for (sk::Body& body : model.bodies) body.in_planes = false;
+  sk::Body& pads = model.bodies.back();
+  pads.in_planes = true;
+  pads.capsule.radius = kCapsuleRadius;
+  pads.hull = pads.capsule.a.transpose();
+  TrajectoryGenerator traj = from_rest(true);
+  check(traj.set_target(leaning_forward()), "the plan is refused");
+  double furthest = pad_x(start_q());
+  for (double t = 0.0; t <= traj.duration(); t += DT)
+    furthest = std::max(furthest, pad_x(as_vector(traj.position_at(t))));
+  const auto side_at = [&](double wall) {
+    const WorkspaceBounds bounds({{"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), wall, -kMargin, -kMargin}});
+    return plan_side(sk::Guard(model, bounds.sides(), positronic_franka::fr3_guard_params()), traj);
+  };
+  check(!side_at(furthest + kMargin + 0.01), "a plan whose hull stays outside the margin is reported");
+  const auto side = side_at(furthest + kMargin - 0.01);
+  check(side && *side == "front", "a plan whose hull enters the margin is not found");
+}
+
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
       {"a_plan_that_stays_inside_the_box_passes", a_plan_that_stays_inside_the_box_passes},
       {"a_plan_past_a_side_is_found", a_plan_past_a_side_is_found},
+      {"a_plan_whose_hull_stays_outside_a_wide_margin_passes",
+       a_plan_whose_hull_stays_outside_a_wide_margin_passes},
       {"a_plan_that_starts_past_a_floor_and_moves_away_passes", a_plan_that_starts_past_a_floor_and_moves_away_passes},
       {"the_check_reads_the_rest_of_the_plan", the_check_reads_the_rest_of_the_plan},
       {"with_phase_synchronization_a_plan_from_rest_follows_the_joint_line",
