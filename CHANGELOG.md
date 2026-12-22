@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as
+  `PoseIkAnswer(q, held_by)`. `held_by` names each side of the box, and `self` for the self pairs, that keeps the flange
+  more than 1 mm (with 1 m per rad) short of the pose. A pose out of reach, or at a joint limit, names none.
+- `Robot.set_target_joints(..., held_by=...)` takes those names with the joints. A move that a side holds ends
+  `BOUNDED`. A name that is neither a side of the bounds nor `self` raises `ValueError`.
 - `Robot.set_gripper_opening(measured, commanded)` reports the gripper opening, 0 closed to 1 open. A part of
   `arm_model` with a hull now meets the sides of the box at the lowest corner of its hull, and a finger hull with
   offsets at the openings from `measured` to `commanded`. So a close command counts as closed at once: from then on no
@@ -10,6 +15,17 @@
   force, the guard holds the fingers at every opening. `State.guard.deepest` and the press cap read the measured opening
   alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
   0.1.12 moves as before.
+
+### Changed
+- **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
+  step did it: the IK (from `held_by`), the clip of the target or a brake. A target counts once at a side. Before, it
+  counted only the clip and the brake. The IK keeps each part 1 cm above its floor at a side, so a pose past a side
+  counted 0.
+- `inverse_kinematics_with_limits` solves with `shared_kinematics.ReachSolver`, on the kinematics that the robot
+  reports. The answers do not change by more than 1e-7 rad.
+- The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
+  margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
+  before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
