@@ -316,6 +316,18 @@ void the_check_of_a_move_into_the_arm_ends_it_before_the_clearance() {
   check(line.within_checked(halfway) == halfway, "a checked point is moved");
 }
 
+// A check of a gripper that opens from 0.4 to 1 reads each opening of that move, and none past it.
+void a_check_covers_the_openings_of_its_gripper_move_only() {
+  TrajectoryGenerator traj = from_rest(true);
+  check(traj.set_target(leaning_forward()), "the plan is refused");
+  positronic_franka::PlanCheck plan_check;
+  plan_check.start(box_guard(a_front_wall(1.0)), traj, {0.4, 1.0});
+  for (const sk::Opening& inside : {sk::Opening(0.4, 1.0), sk::Opening(1.0, 0.7), sk::Opening(0.39)})
+    check(plan_check.covers(inside), "the check does not cover " + std::to_string(inside.start));
+  for (const sk::Opening& past : {sk::Opening(1.0, 0.0), sk::Opening(0.3), sk::Opening()})
+    check(!plan_check.covers(past), "the check covers " + std::to_string(past.start));
+}
+
 void the_check_of_a_clear_move_reaches_its_target() {
   const sk::Guard& self = positronic_franka::fr3_self_guard();
   positronic_franka::LineCheck line;
@@ -325,6 +337,22 @@ void the_check_of_a_clear_move_reaches_its_target() {
         "the checked move does not reach its target");
   check(positronic_franka::LineCheck{}.within_checked(leaning_forward()) == leaning_forward(),
         "with no check, a point is moved");
+}
+
+// Near the clearance, a step further into the arm is not clear, and the step back is. From a point past the clearance,
+// a step that keeps the pair where it is is clear.
+void a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear() {
+  const sk::Guard& self = positronic_franka::fr3_self_guard();
+  positronic_franka::LineCheck line;
+  line.start(self, start_q(), into_the_arm());
+  while (line.pending() && !line.step(self, positronic_franka::PLAN_CHECK_SAMPLES)) {
+  }
+  const Vector7d near = line.checked_point();
+  const Vector7d past = near + 0.05 * (into_the_arm() - start_q());
+  check(!line.clear_step(self, near, past), "a step into the arm is clear");
+  check(line.clear_step(self, past, near), "a step out of the arm is not clear");
+  check(line.clear_step(self, past, past), "a hold past the clearance is not clear");
+  check(!line.pending() && line.within_checked(into_the_arm()) == into_the_arm(), "the check of the move goes on");
 }
 
 // The normal of a wall that the plan of retarget_near_a_wall() comes near.
@@ -578,7 +606,10 @@ int main() {
       {"a_refused_brake_before_a_side_raises", a_refused_brake_before_a_side_raises},
       {"the_check_of_a_move_into_the_arm_ends_it_before_the_clearance",
        the_check_of_a_move_into_the_arm_ends_it_before_the_clearance},
+      {"a_check_covers_the_openings_of_its_gripper_move_only", a_check_covers_the_openings_of_its_gripper_move_only},
       {"the_check_of_a_clear_move_reaches_its_target", the_check_of_a_clear_move_reaches_its_target},
+      {"a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear",
+       a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
