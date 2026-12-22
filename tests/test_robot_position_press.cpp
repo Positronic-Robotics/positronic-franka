@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -130,18 +131,22 @@ class Rig {
       fastest_down_ = std::max(fastest_down_, height < positronic_franka::PRESS_ZONE - 0.003
                                                   ? (last_height_ - height) / 1e-3 : 0.0);
       last_height_ = height;
+      lowest_ = std::min(lowest_, height);
     }
     return most;
   }
   double reference_height() { return pad_height(bounds_, Eigen::Map<const Vector7d>(link().state().q_d.data())); }
   // The fastest that the reference took the pad down more than 3 mm inside PRESS_ZONE, m/s.
   double fastest_down() const { return fastest_down_; }
+  // The lowest that the reference took the pad, m over the side.
+  double lowest() const { return lowest_; }
 
  private:
   WorkspaceBounds bounds_;
   std::optional<Robot> robot_;
   double fastest_down_ = 0.0;
   double last_height_ = 1.0;
+  double lowest_ = 1.0;
 };
 
 std::string newtons(double force) { return std::to_string(force) + " N"; }
@@ -161,7 +166,7 @@ void check_a_press(const std::string& name, const Desk& desk) {
   std::cout << "  " << name << ": the touch peaks at " << newtons(most) << ", the target again at " << newtons(again)
             << ", the rest is " << newtons(rest) << "\n";
   check(std::max(most, again) < 0.8 * COLLISION_LIMIT, name + ": the press peaks at " + newtons(std::max(most, again)));
-  check(rest < CAP && rest > 0.45 * CAP, name + ": the arm rests with " + newtons(rest));
+  check(rest < CAP && rest > 0.35 * CAP, name + ": the arm rests with " + newtons(rest));
   check(rig.fastest_down() < 1.05 * TOUCH_SPEED, name + ": the pads go down at " + std::to_string(rig.fastest_down()));
   const auto guard = rig.robot().state().guard;
   check(guard.pressed_ticks.count("desk") == 1 && guard.bindings.count("desk") == 1, name + ": no report of the press");
@@ -180,6 +185,20 @@ void the_position_loop_presses_with_at_most_the_cap() {
       off.reading_offset = offset;
       check_a_press(desk + ", reading off by " + newtons(offset), off);
     }
+  }
+}
+
+// Near the base the joint springs are stiffer, and the plan to a target that yielded dips.
+void near_the_base_the_touch_stays_under_the_collision_limit() {
+  for (const double over_the_side : {0.0157, 0.020}) {
+    Rig rig(desk_at(over_the_side));
+    rig.robot().set_target_joints(hand_moved_by({-0.25, 0.0, over_the_side - 0.005}));
+    rig.run(4.0);
+    rig.robot().set_target_joints(hand_moved_by({-0.25, 0.0, -START_HEIGHT - 0.02}));
+    const double most = rig.run(5.0);
+    std::cout << "  near the base, " << 1e3 * over_the_side << " mm over its side: peak " << newtons(most) << "\n";
+    check(most < 0.8 * COLLISION_LIMIT, "near the base the press peaks at " + newtons(most));
+    check(rig.run(0.5) < CAP, "near the base the arm rests over the cap");
   }
 }
 
@@ -234,12 +253,86 @@ void a_reading_that_fails_on_the_way_down_stops_the_pads() {
   check(rig.reference_height() < -0.019, "the pad does not go on with a reading");
 }
 
-// Fingers that close against the desk grow down by `growth` m in `seconds`. The arm gives way.
-void check_fingers_that_close(double growth, double seconds, double over_the_side) {
+// Gives the arm random targets in motion, each `period` s, over and under a desk at `over_the_side`, with the hand
+// turned. A plan that starts in motion can go lower than both of its ends. Returns the most force on the desk, N.
+double run_random_targets(Rig& rig, double over_the_side, double lowest, double period, int seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<> any(-1.0, 1.0);
+  double aside = 0.0, height = 0.05, most = 0.0;
+  for (int i = 0; i < static_cast<int>(6.0 / period); ++i) {
+    aside = std::clamp(aside + 0.4 * period * any(rng), -0.2, 0.2);
+    height = std::clamp(height + (0.6 * any(rng) - 0.02) * period, lowest, 0.05);
+    Vector7d target = pad_at(over_the_side + height, aside);
+    target(6) += 1.5 * any(rng);
+    rig.robot().set_target_joints(target);
+    most = std::max(most, rig.run(period));
+  }
+  return most;
+}
+
+void targets_that_reach_the_arm_in_motion_press_under_the_collision_limit() {
+  for (const double over_the_side : {0.0, 0.0157})
+    for (const double period : {0.04, 0.3})
+      for (const double lowest : {0.0005, -0.02}) {
+        double most = 0.0, fastest = 0.0;
+        for (int seed = 0; seed < 2; ++seed) {
+          Rig rig(desk_at(over_the_side));
+          most = std::max(most, run_random_targets(rig, over_the_side, lowest, period, seed));
+          fastest = std::max(fastest, rig.fastest_down());
+        }
+        const std::string name = "targets each " + std::to_string(period) + " s from " + std::to_string(lowest) +
+                                 " m over a desk " + std::to_string(over_the_side) + " m over its side";
+        std::cout << "  " << name << ": peak " << newtons(most) << ", at most " << fastest << " m/s down\n";
+        check(most < COLLISION_LIMIT, name + ": the press peaks at " + newtons(most));
+        check(fastest < 2.5 * TOUCH_SPEED, name + ": the pads go down at " + std::to_string(fastest) + " m/s");
+      }
+}
+
+// With no force reading, new targets do not take the pads lower than the limit on the way either.
+void with_no_reading_targets_in_motion_do_not_push() {
+  Desk desk = desk_at(-1.0);
+  desk.reading = Desk::Reading::kAllZero;
+  Rig rig(desk);
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<> any(-1.0, 1.0);
+  double ahead = 0.0, aside = 0.0, height = 0.012;
+  for (int i = 0; i < 250; ++i) {
+    aside = std::clamp(aside + 0.02 * any(rng), -0.2, 0.2);
+    ahead = std::clamp(ahead + 0.015 * any(rng), -0.1, 0.1);
+    height = std::clamp(height + 0.004 * any(rng), 0.0005, 0.02);
+    Vector7d target = hand_moved_by({ahead, aside, height - START_HEIGHT});
+    target(4) += 0.15 * any(rng);
+    target(6) += 0.3 * any(rng);
+    rig.robot().set_target_joints(target);
+    rig.run(0.04);
+  }
+  std::cout << "  with no reading the pads go to " << rig.lowest() << " m over the side\n";
+  check(rig.lowest() > positronic_franka::PRESS_NEEDS_READING_BELOW - 0.001,
+        "with no reading the pads go to " + std::to_string(rig.lowest()) + " m over the side");
+}
+
+// A pad that rests on the desk moves aside to a target at the height of the desk.
+void a_move_along_the_desk_presses_with_about_the_cap() {
+  for (const double stiffness : {5e3, 1e5}) {
+    Rig rig(desk_at(0.0, stiffness));
+    rig.robot().set_target_joints(pad_at(-0.02));
+    rig.run(5.0);
+    rig.robot().set_target_joints(pad_at(0.0, 0.25));
+    const double most = rig.run(6.0);
+    std::cout << "  a move along a " << stiffness / 1e3 << " N/mm desk presses with at most " << newtons(most) << "\n";
+    check(most < 1.2 * CAP, "a move along the desk presses with " + newtons(most));
+  }
+}
+
+// Fingers that close against the desk grow down by `growth` m in `seconds`, with the hand `ahead` m ahead of HAND_DOWN.
+// The arm gives way.
+void check_fingers_that_close(double growth, double seconds, double over_the_side, double ahead = 0.0) {
   for (const double stiffness : {5e3, 1e5}) {
     Desk desk = desk_at(over_the_side, stiffness);
     Rig rig(desk);
-    rig.robot().set_target_joints(pad_at(-0.02));
+    rig.robot().set_target_joints(hand_moved_by({ahead, 0.0, 0.0}));
+    rig.run(3.0);
+    rig.robot().set_target_joints(hand_moved_by({ahead, 0.0, -0.02 - START_HEIGHT}));
     rig.run(4.0);
     const double from = desk.height;
     double most = 0.0;
@@ -251,8 +344,9 @@ void check_fingers_that_close(double growth, double seconds, double over_the_sid
     }
     most = std::max(most, rig.run(1.0));
     const double rest = rig.run(0.5);
-    std::cout << "  fingers grow " << 1e3 * growth << " mm on a " << stiffness / 1e3 << " N/mm desk " << 1e3 * over_the_side
-              << " mm over its side: peak " << newtons(most) << ", rest " << newtons(rest) << "\n";
+    std::cout << "  fingers grow " << 1e3 * growth << " mm on a " << stiffness / 1e3 << " N/mm desk "
+              << 1e3 * over_the_side << " mm over its side, hand " << ahead << " m ahead: peak " << newtons(most)
+              << ", rest " << newtons(rest) << "\n";
     check(most < COLLISION_LIMIT, "the closing fingers press with " + newtons(most));
     check(rest < CAP, "after the fingers closed the arm presses with " + newtons(rest));
   }
@@ -260,6 +354,7 @@ void check_fingers_that_close(double growth, double seconds, double over_the_sid
 
 void the_arm_gives_way_to_fingers_that_close_against_the_desk() {
   check_fingers_that_close(0.0029, 0.35, 0.0);
+  check_fingers_that_close(0.0029, 0.35, 0.0, -0.25);  // the arm is about twice as stiff there
   check_fingers_that_close(0.0134, 0.65, 0.0);
   check_fingers_that_close(0.0112, 0.65, 0.0045);
 }
@@ -309,10 +404,16 @@ void a_press_allocates_nothing() {
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
       {"the_position_loop_presses_with_at_most_the_cap", the_position_loop_presses_with_at_most_the_cap},
+      {"near_the_base_the_touch_stays_under_the_collision_limit",
+       near_the_base_the_touch_stays_under_the_collision_limit},
       {"in_free_air_the_pads_reach_a_target_past_the_side", in_free_air_the_pads_reach_a_target_past_the_side},
       {"with_no_position_press_cap_the_pads_stop_at_the_side", with_no_position_press_cap_the_pads_stop_at_the_side},
       {"with_no_force_reading_the_pads_do_not_push", with_no_force_reading_the_pads_do_not_push},
       {"a_reading_that_fails_on_the_way_down_stops_the_pads", a_reading_that_fails_on_the_way_down_stops_the_pads},
+      {"targets_that_reach_the_arm_in_motion_press_under_the_collision_limit",
+       targets_that_reach_the_arm_in_motion_press_under_the_collision_limit},
+      {"with_no_reading_targets_in_motion_do_not_push", with_no_reading_targets_in_motion_do_not_push},
+      {"a_move_along_the_desk_presses_with_about_the_cap", a_move_along_the_desk_presses_with_about_the_cap},
       {"the_arm_gives_way_to_fingers_that_close_against_the_desk",
        the_arm_gives_way_to_fingers_that_close_against_the_desk},
       {"a_low_hand_slides_along_the_desk", a_low_hand_slides_along_the_desk},

@@ -7,10 +7,10 @@
   pad toward a side with a pad allowance. With it, the position loop lets a pad past the side by the pad allowance, as
   the torque loop does. With `None`, the default, each pad stops at each side there as before, and the hash of the box
   does not change. The limit acts from 25 mm over the side down, since a desk can stand above its saved side:
-  - A pad goes down at most at `touch_speed`, slower from half of the cap on, and stops at the cap. The limit takes the
-    larger of two forces: the joint stiffness times the distance of the arm from its reference, and the external wrench
-    of libfranka.
-  - At 90 % of the cap the target yields: it moves up along the normal of the side to a press of 80 %, and the move ends
+  - A pad goes down at most at `touch_speed`, slower from 45 % of the cap on, and stops at 90 %. This holds on the way
+    too: a plan that starts in motion can go lower than both of its ends. The limit takes the larger of two forces: the
+    joint stiffness times the distance of the arm from its reference, and the external wrench of libfranka.
+  - At 85 % of the cap the target yields: it moves up along the normal of the side to a press of 80 %, and the move ends
     `BOUNDED`. The arm still slides along the side, and gives way when the gripper closes against a desk.
   - Lower than 10 mm over the side, a pad goes down only with a force reading. A wrench that is not finite, or all zero
     as libfranka gives it near a singularity, stops it.
