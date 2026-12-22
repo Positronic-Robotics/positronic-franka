@@ -244,6 +244,17 @@ class LineCheck {
     return false;
   }
 
+  // Whether a step from `from` to `to` brings no two links closer than the clearance, or than at `from` when that is
+  // less. It ends the check of the move.
+  bool clear_step(const shared_kinematics::Guard& guard, const Vector7d& from, const Vector7d& to) {
+    clear();
+    guard.check_values(from, scratch_, start_);
+    guard.check_values(to, scratch_, values_);
+    for (std::size_t k = 0; k < guard.model().self.pairs.size(); ++k)
+      if (values_[k] < std::min(guard.self_pair_limit(static_cast<int>(k)), start_[k])) return false;
+    return true;
+  }
+
   // The last point of the move that the check let through.
   Vector7d checked_point() const { return point_(checked_); }
 

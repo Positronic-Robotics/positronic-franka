@@ -762,8 +762,16 @@ private:
           if (guard.box && next_ref != ref) next_ref = slow_near_the_box_(guard, ref, next_ref, target, period.toSec());
           const SpatialJacobian J = flange_point_jacobian_(st, gains.stiffness_point);
           const Matrix7d Kp = J.transpose() * gains.Kx.asDiagonal() * J + Matrix7d(gains.Kq.asDiagonal());
-          if (guard.box) next_ref = cap_the_press_(guard, q, ref, next_ref, Kp);
-          ref = line_check.within_checked(next_ref);
+          next_ref = line_check.within_checked(next_ref);
+          if (guard.box && cap_the_press_(guard, q, ref, next_ref, Kp)) {
+            next_ref = slide_within_limits_(guard, *limiter, gains, st, ref, period.toSec());
+            // The slide leaves the line to the target, so the self pairs of the line from its end are not checked.
+            if (!guard.target->model().self.pairs.empty()) {
+              if (!line_check.clear_step(*guard.target, ref, next_ref)) next_ref = guard.pressed.on_line;
+              line_check.start(*guard.target, next_ref, target);
+            }
+          }
+          ref = next_ref;
 
           // The position loop's arrival rule: there is no arrival to test while the reference still moves.
           if (goal_in_flight != 0) {
@@ -1071,8 +1079,11 @@ private:
     sk::Guard::Scratch scratch;
     // The distances at the measured joints of this tick, from record_deepest_.
     sk::Distances rows;
-    // Per row of `rows`, the force with which the spring presses that pad past its side, N; 0 for no press.
-    std::vector<double> presses;
+    // Per row of `rows`, the gradient of a pad past its side; 0 for each other row.
+    Eigen::MatrixXd pads_past;
+    sk::PressScratch press_scratch;
+    // The reference step of this tick under the press cap, from cap_the_press_.
+    sk::PressStep pressed;
   };
 
   // Gives a control loop the guards of its `loop` in force when set_workspace_bounds changed them since it last looked.
@@ -1196,40 +1207,34 @@ private:
     return next == target && (target - slowed).cwiseAbs().maxCoeff() <= BOX_HOLD_TOLERANCE ? target : slowed;
   }
 
-  // The step from `ref` to `next`, cut so that the spring press k (g . (q - ref)), k = 1 / (g^T Kp^+ g), of no pad
-  // past a side goes over the press cap. Reads the rows of record_deepest_.
-  Vector7d cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
-                          const Matrix7d& Kp) {
-    std::optional<SpringCompliance> spring;
+  // Takes the part that presses a pad past its side with more than the press cap out of the reference step from `ref`
+  // to `next`, into guard.pressed. Returns whether a pad cuts the step. Reads the rows of record_deepest_.
+  bool cap_the_press_(LoopGuard& guard, const Vector7d& q, const Vector7d& ref, const Vector7d& next,
+                      const Matrix7d& Kp) {
     const std::vector<sk::PlaneDistance>& rows = guard.rows.planes;
-    guard.presses.assign(rows.size(), 0.0);
-    double s = 1.0;
-    std::optional<std::string_view> capped;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-      const sk::PlaneDistance& row = rows[i];
-      if (!(row.floor < 0.0 && row.distance < 0.0)) continue;  // only a pad that may pass the side, and is past it
-      const Vector7d g = row.gradient;
-      if (!spring) spring.emplace(Kp);
-      const double compliance = spring->along(g);
-      if (!(compliance > 0.0)) continue;  // the spring has no stiffness along g, so it cannot press the pad
-      const double lead = g.dot(q - ref);
-      guard.presses[i] = lead / compliance;
-      const double deeper = g.dot(ref - next);
-      if (!(deeper > 0.0)) continue;
-      const double room = std::max(0.0, guard.press_cap * compliance - lead);
-      if (room < s * deeper) {
-        s = room / deeper;
-        capped = row.side;
-      }
+    guard.pads_past.setZero(rows.size(), 7);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      if (rows[i].floor < 0.0 && rows[i].distance < 0.0) guard.pads_past.row(i) = rows[i].gradient.transpose();
+    sk::cap_press_into(guard.pads_past, Kp, q, ref, next, guard.press_cap, guard.press_scratch, guard.pressed);
+    std::lock_guard<std::mutex> lk(guard_mutex_);
+    if (guards_version_.load() == guard.version) {
+      for (std::size_t i = 0; i < rows.size(); ++i) guard_counts_.record_press(rows[i].side, guard.pressed.press(i));
+      if (guard.pressed.contact) guard_counts_.count_pressed(rows[*guard.pressed.contact].side);
     }
-    {
-      std::lock_guard<std::mutex> lk(guard_mutex_);
-      if (guards_version_.load() == guard.version) {
-        for (std::size_t i = 0; i < rows.size(); ++i) guard_counts_.record_press(rows[i].side, guard.presses[i]);
-        if (capped) guard_counts_.count_pressed(*capped);
-      }
+    return guard.pressed.contact.has_value();
+  }
+
+  // The step from `ref` that cap_the_press_ gives, scaled to the limits that its new direction can pass: the joint
+  // speed caps, the range brake, the tool point speed and the box. A scale keeps the press cap.
+  Vector7d slide_within_limits_(LoopGuard& guard, const sk::RateLimiter& limiter, const TorqueGains& gains,
+                                const franka::RobotState& st, const Vector7d& ref, double dt) {
+    Vector7d step = guard.pressed.q - ref;
+    step *= limiter.step_scale(ref, step, dt);
+    if (gains.max_tool_point_speed) {
+      const SpatialJacobian J_ref = flange_point_jacobian_at_(st, ref, gains.tool_point);
+      step = limit_tool_point_speed(ref, ref + step, J_ref.topRows<3>(), *gains.max_tool_point_speed, dt) - ref;
     }
-    return capped ? Vector7d(ref + s * (next - ref)) : next;
+    return ref + guard.box->speed_scale(ref, step, dt, guard.scratch).s * step;
   }
 
   // The joints that the control loop moves from: the torque loop's reference, or the position loop's last command.

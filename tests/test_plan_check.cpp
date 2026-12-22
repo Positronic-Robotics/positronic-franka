@@ -327,6 +327,22 @@ void the_check_of_a_clear_move_reaches_its_target() {
         "with no check, a point is moved");
 }
 
+// Near the clearance, a step further into the arm is not clear, and the step back is. From a point past the clearance,
+// a step that keeps the pair where it is is clear.
+void a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear() {
+  const sk::Guard& self = positronic_franka::fr3_self_guard();
+  positronic_franka::LineCheck line;
+  line.start(self, start_q(), into_the_arm());
+  while (line.pending() && !line.step(self, positronic_franka::PLAN_CHECK_SAMPLES)) {
+  }
+  const Vector7d near = line.checked_point();
+  const Vector7d past = near + 0.05 * (into_the_arm() - start_q());
+  check(!line.clear_step(self, near, past), "a step into the arm is clear");
+  check(line.clear_step(self, past, near), "a step out of the arm is not clear");
+  check(line.clear_step(self, past, past), "a hold past the clearance is not clear");
+  check(!line.pending() && line.within_checked(into_the_arm()) == into_the_arm(), "the check of the move goes on");
+}
+
 // The normal of a wall that the plan of retarget_near_a_wall() comes near.
 const Eigen::Vector3d NEAR_WALL_NORMAL = Eigen::Vector3d(-0.31894565166092725, -0.91076013913642195, 0.26227779213420205);
 
@@ -579,6 +595,8 @@ int main() {
       {"the_check_of_a_move_into_the_arm_ends_it_before_the_clearance",
        the_check_of_a_move_into_the_arm_ends_it_before_the_clearance},
       {"the_check_of_a_clear_move_reaches_its_target", the_check_of_a_clear_move_reaches_its_target},
+      {"a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear",
+       a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

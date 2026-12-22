@@ -215,6 +215,7 @@ class Link {
     ticks_left_ = 0;
     control_returns_ = 0;
     timing_ = false;
+    torque_arm_ = nullptr;
     callback_cpu_s_.clear();
     recovery_held_ = false;
     motion_start_reflexes_ = 0;
@@ -249,10 +250,18 @@ class Link {
     state_.dq = {};
     follow_kinematics_();
   }
+  // From now on `arm` moves the joints of the state by the torques of each tick, until the next reset. With none, the
+  // joints of a torque call stand still.
+  void move_by_torques(std::function<void(RobotState&, const std::array<double, 7>&)> arm) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    torque_arm_ = std::move(arm);
+  }
   // From now on the control call keeps the processor time of each callback, until the next reset.
   void time_callbacks() {
     std::lock_guard<std::mutex> lk(mutex_);
     timing_ = true;
+    // Room for a minute of ticks, so that the record takes no heap memory in a tick.
+    callback_cpu_s_.reserve(60000);
   }
   // The processor time of each callback since time_callbacks(), s.
   std::vector<double> callback_cpu_seconds() {
@@ -499,7 +508,11 @@ class Link {
   void follow_kinematics_() {
     if (kinematics() == Kinematics::kFr3) state_.O_T_EE = fr3_flange(state_.q).pose;
   }
-  void apply_(const Torques&) {}
+  void apply_(const Torques& cmd) {
+    if (!torque_arm_) return;
+    torque_arm_(state_, cmd.tau_J);
+    follow_kinematics_();
+  }
   // Keeps the command of a tick and the state after it in the record, which holds the last RECORD_TICKS ticks.
   template <typename Command>
   void record_(const Command& cmd) {
@@ -546,6 +559,7 @@ class Link {
   bool recovery_held_ = false;
   bool recovery_waits_ = false;
   std::vector<double> callback_cpu_s_;
+  std::function<void(RobotState&, const std::array<double, 7>&)> torque_arm_;
   int motion_start_reflexes_ = 0;
   bool position_loop_limits_rate_ = false;
   std::pair<int, int> control_call_scheduling_{SCHED_OTHER, 0};

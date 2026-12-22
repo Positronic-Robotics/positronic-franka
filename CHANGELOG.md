@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour.** At the press cap of a side, the `SoftwareImpedance` torque loop takes only the part that presses a pad
+  past the cap out of the reference step. The part along the side goes on, so a pad slides along a desk with the press
+  at the cap. Before, the loop scaled the whole step, and the arm stopped. The cap, and the press at which it acts, do
+  not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
+  the spring, as it does under the press cap.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with

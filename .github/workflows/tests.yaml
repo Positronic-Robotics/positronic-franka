@@ -292,6 +292,14 @@ jobs:
             tests/test_robot_reference_brake.cpp *.o -o test_robot_reference_brake
           ./test_robot_reference_brake
 
+      - name: Run the robot press slide tests
+        run: |
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I shared-kinematics/tests -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_robot_press_slide.cpp *.o -o test_robot_press_slide
+          ./test_robot_press_slide
+
       # Once with realtime priority refused, then at an RLIMIT_RTPRIO of 80, as a unit that allows only the control
       # thread its priority, and of 99, where the fake libfranka raises the thread that builds the Robot. prlimit sets
       # the limit of this step's shell, and the test inherits it.
