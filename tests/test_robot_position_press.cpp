@@ -63,6 +63,14 @@ WorkspaceBounds desk_bounds(std::optional<double> position_press_cap = CAP) {
                          position_press_cap);
 }
 
+// desk_bounds() in a rig frame in which the arm base stands at `base`.
+WorkspaceBounds desk_bounds_from(const Eigen::Isometry3d& base) {
+  const Eigen::Vector3d up = base.linear().col(2);
+  return WorkspaceBounds(
+      {{"desk", SideKind::kSurface, up, -side_height() - up.dot(base.translation()), 0.03, -0.005}}, base.matrix(),
+      TOUCH_SPEED, positronic_franka::DEFAULT_PRESS_CAP, CAP);
+}
+
 // HAND_DOWN with the hand moved by `offset`, m, and not turned.
 Vector7d hand_moved_by(const Eigen::Vector3d& offset) {
   Vector7d q = hand_down();
@@ -185,6 +193,32 @@ void the_position_loop_presses_with_at_most_the_cap() {
       off.reading_offset = offset;
       check_a_press(desk + ", reading off by " + newtons(offset), off);
     }
+  }
+}
+
+// A reading that is 3 N too high sets the press, so a force that is read along another axis changes it.
+void the_press_does_not_change_with_the_turn_of_the_base() {
+  const auto rest_at = [](const Eigen::Isometry3d& base) {
+    Desk desk = desk_at(0.0, 5e3);
+    desk.reading_offset = 3.0;
+    Rig rig(desk, desk_bounds_from(base));
+    rig.robot().set_target_joints(pad_at(-0.02));
+    rig.run(5.0);
+    return rig.run(0.5);
+  };
+  const auto turned = [](double angle, const Eigen::Vector3d& axis) {
+    return Eigen::Isometry3d(Eigen::Translation3d(0.35, 0.44, 0.3) * Eigen::AngleAxisd(angle, axis));
+  };
+  const double straight = rest_at(Eigen::Isometry3d::Identity());
+  const std::vector<std::pair<std::string, Eigen::Isometry3d>> bases = {
+      {"turned 90 degrees about the vertical", turned(M_PI / 2, Eigen::Vector3d::UnitZ())},
+      {"tilted 30 degrees", turned(M_PI / 6, Eigen::Vector3d::UnitX())},
+      {"on a wall, so the side is vertical", turned(M_PI / 2, Eigen::Vector3d::UnitY())},
+  };
+  for (const auto& [name, base] : bases) {
+    const double rest = rest_at(base);
+    std::cout << "  base " << name << ": rests with " << newtons(rest) << ", not turned " << newtons(straight) << "\n";
+    check(std::abs(rest - straight) < 0.01, "a base " + name + " changes the press");
   }
 }
 
@@ -404,6 +438,7 @@ void a_press_allocates_nothing() {
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
       {"the_position_loop_presses_with_at_most_the_cap", the_position_loop_presses_with_at_most_the_cap},
+      {"the_press_does_not_change_with_the_turn_of_the_base", the_press_does_not_change_with_the_turn_of_the_base},
       {"near_the_base_the_touch_stays_under_the_collision_limit",
        near_the_base_the_touch_stays_under_the_collision_limit},
       {"in_free_air_the_pads_reach_a_target_past_the_side", in_free_air_the_pads_reach_a_target_past_the_side},

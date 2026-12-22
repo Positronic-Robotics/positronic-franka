@@ -32,7 +32,7 @@ constexpr double PRESS_SAME_TARGET = 1e-6;
 constexpr double PRESS_REST_SPEED = 1e-3;
 
 // The force, N, with which the robot presses along -n, from O_F_ext_hat_K of libfranka, in which a force of the robot
-// on its environment is positive. Empty for a wrench that is not finite, and for the all-zero wrench that libfranka
+// on its environment is positive. That wrench and `n` are in the base frame, not in the rig frame of the sides. Empty for a wrench that is not finite, and for the all-zero wrench that libfranka
 // gives near a singularity.
 inline std::optional<double> measured_press(const std::array<double, 6>& wrench, const Eigen::Vector3d& n) {
   const Eigen::Map<const Vector6d> w(wrench.data());

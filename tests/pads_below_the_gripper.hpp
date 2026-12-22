@@ -26,6 +26,7 @@ inline shared_kinematics::ArmModel fr3_with_pads_below_the_gripper() {
 inline double pad_height(const positronic_franka::WorkspaceBounds& bounds, const positronic_franka::Vector7d& q) {
   shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
   model.self.pairs.clear();
+  model.base_pose.matrix() = bounds.base_pose();
   for (const auto& row : shared_kinematics::Guard(model, bounds.sides()).distances(q).planes)
     if (row.body == "pads") return row.distance;
   throw std::logic_error("the model has no pad");
