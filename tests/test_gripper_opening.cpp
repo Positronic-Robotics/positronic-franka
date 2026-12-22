@@ -16,15 +16,15 @@
 #include <vector>
 
 #include "fr3_flange.hpp"
-#include "gripper_opening.hpp"
+#include "last_gripper_report.hpp"
 #include "robot.hpp"
 
 namespace {
 
 namespace sk = shared_kinematics;
 using positronic_franka::GoalStatus;
-using positronic_franka::GripperOpening;
 using positronic_franka::InternalImpedance;
+using positronic_franka::LastGripperReport;
 using positronic_franka::Robot;
 using positronic_franka::SoftwareImpedance;
 using positronic_franka::Vector7d;
@@ -104,25 +104,22 @@ double over_the_desk(const Vector7d& q, double opening) {
   return tip_height(q, opening) - (tip_height(hand_down(), 0.0) - 0.01);
 }
 
-void a_report_is_in_force_until_it_is_too_old() {
-  using Clock = GripperOpening::Clock;
+void the_last_report_is_in_force() {
   const auto is = [](const sk::Opening& o, double start, double end) { return o.start == start && o.end == end; };
-  GripperOpening gripper;
-  const Clock::time_point t0 = Clock::now();
-  check(is(gripper.measured(t0), 0.0, 1.0) && is(gripper.to_commanded(t0), 0.0, 1.0), "with no report, an opening");
-  gripper.report(0.8, 0.1, t0);
-  const Clock::time_point last = t0 + positronic_franka::GRIPPER_REPORT_FRESH_FOR - milliseconds(1);
-  check(is(gripper.measured(last), 0.8, 0.8), "the measured opening is not in force");
-  check(is(gripper.to_commanded(last), 0.8, 0.1), "the move is not in force");
-  const Clock::time_point old = last + milliseconds(1);
-  check(is(gripper.measured(old), 0.0, 1.0) && is(gripper.to_commanded(old), 0.0, 1.0), "an old report is in force");
+  LastGripperReport gripper;
+  check(is(gripper.to_commanded(), 0.0, 1.0), "with no report, an opening");
+  const double before = LastGripperReport::now();
+  gripper.set(0.3, 0.9);
+  gripper.set(0.8, 0.1);
+  check(is(gripper.get().to_commanded(before), 0.8, 0.1), "the last move is not in force");
+  check(is(gripper.get().measured(before + sk::GripperReport::FRESH_S - 1e-3), 0.8, 0.8), "the report is too old");
 }
 
 void an_opening_outside_0_to_1_is_refused() {
   for (const auto& [measured, commanded] : {std::pair{-0.01, 0.5}, {0.5, 1.01}, {std::nan(""), 0.5}}) {
     bool refused = false;
     try {
-      GripperOpening().report(measured, commanded);
+      LastGripperReport().set(measured, commanded);
     } catch (const std::invalid_argument&) {
       refused = true;
     }
@@ -232,7 +229,7 @@ void the_deepest_pass_is_that_of_the_measured_fingertip() {
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
-      {"a_report_is_in_force_until_it_is_too_old", a_report_is_in_force_until_it_is_too_old},
+      {"the_last_report_is_in_force", the_last_report_is_in_force},
       {"an_opening_outside_0_to_1_is_refused", an_opening_outside_0_to_1_is_refused},
       {"a_target_into_the_desk_stops_the_fingertip_of_the_reported_opening_at_the_desk",
        a_target_into_the_desk_stops_the_fingertip_of_the_reported_opening_at_the_desk},

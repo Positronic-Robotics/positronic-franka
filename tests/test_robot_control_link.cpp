@@ -1252,7 +1252,7 @@ void a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move() {
 
 // The pose folds the arm onto itself, inside its joint limits. The box holds nothing, so the move ends REACHED.
 void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self() {
-  Robot robot = make_robot();
+  Robot robot = make_robot(10.0);
   go_over_the_desk(robot);
   check(robot.state().guard.bindings.empty(), "a pose over the desk counts a binding");
   Vector7d folded = pose_over_the_desk(0.05);
@@ -1260,7 +1260,11 @@ void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_s
   // The first solve runs out of its steps on the way to the fold, so it names no hold.
   move_to_pose(robot, folded);
   check(robot.state().guard.bindings.empty(), "a solve still on its way counts a binding");
-  for (int i = 0; i < 20; ++i) check(move_to_pose(robot, folded) == GoalStatus::REACHED, "a held move ends BOUNDED");
+  for (int i = 0; i < 20; ++i) {
+    const GoalStatus status = move_to_pose(robot, folded);
+    check(status != GoalStatus::BOUNDED, "a held move ends BOUNDED");
+    check(status == GoalStatus::REACHED, "a held move ends short: " + robot.goal().reason);
+  }
   check((flange_pose_at(robot.state().q) - folded).head<3>().norm() > 0.02, "the arm reaches the folded pose");
   check(robot.state().guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 20}},
         "20 held poses are not 20 bindings at self");
