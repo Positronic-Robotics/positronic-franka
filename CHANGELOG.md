@@ -10,6 +10,11 @@
   force, the guard holds the fingers at every opening. `State.guard.deepest` and the press cap read the measured opening
   alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
   0.1.12 moves as before.
+- `Robot.make_room_for_the_gripper()` moves an arm that stands still off a side, when the gripper move of the last
+  report takes a part past its floor. The tips of a 2F-85 go 13 mm down as they close, so a close over the desk can put
+  them into it with the arm still. The hand moves along the normal of the side, only as far as the gripper needs, and
+  keeps its rotation. The call commands no move while one is in flight or with no report in force. An arm of a caller
+  that does not call it does not move.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the

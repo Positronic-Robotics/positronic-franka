@@ -10,6 +10,7 @@
 #include <cmath>
 #include <algorithm>
 #include <iomanip>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -40,6 +41,7 @@
 #include "gripper_opening.hpp"
 #include "plan_check.hpp"
 #include "reference_envelope.hpp"
+#include "room_for_a_close.hpp"
 #include "thread_scheduling.hpp"
 #include "workspace_bounds.hpp"
 
@@ -262,6 +264,19 @@ class Robot {
   // meets them at every opening. Raises std::invalid_argument for a value outside 0 to 1.
   void set_gripper_opening(double measured, double commanded) { gripper_.report(measured, commanded); }
 
+  // Commands a move off the sides, when the gripper move of the last report takes a part past its floor at an arm that
+  // stands still. The flange keeps its rotation. Returns whether it commands one: not with a move in flight, with no
+  // report in force (the measured and the commanded openings are then the same), or with room for the gripper move.
+  bool make_room_for_the_gripper() {
+    const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
+    if (!guard || goal().status == GoalStatus::IN_FLIGHT) return false;
+    const GripperOpening::Clock::time_point now = GripperOpening::Clock::now();
+    const std::optional<Vector7d> room = room_for_a_close(flange_kinematics_(), *guard, reference_now_(),
+                                                          gripper_.measured(now), gripper_.to_commanded(now));
+    if (room) set_target_joints(*room);
+    return room.has_value();
+  }
+
   // The move in flight, read without blocking.
   Goal goal() {
     // A stuck loop never reaches its deadline check, so end its move here.
@@ -461,13 +476,8 @@ class Robot {
       double pinv_reg = DAMPED_IK_DAMPING, double nullspace_gain = DAMPED_IK_NULLSPACE_GAIN,
       double line_search_alpha = DAMPED_IK_LINE_SEARCH_ALPHA, double line_search_beta = DAMPED_IK_LINE_SEARCH_BETA,
       int line_search_max_steps = DAMPED_IK_LINE_SEARCH_MAX_STEPS) {
-    franka::RobotState st = read_robot_state_();
-    const auto kinematics = [&](const Vector7d& q) {
-      st.q = to_std_array7_(q);
-      return ToolKinematics{flange_pose_matrix_(st), flange_jacobian_(st)};
-    };
-    return solve_damped_pose_ik(kinematics, flange_pose_wxyz, q0, tol, max_iters, min_step, pinv_reg, nullspace_gain,
-                                line_search_alpha, line_search_beta, line_search_max_steps);
+    return solve_damped_pose_ik(flange_kinematics_(), flange_pose_wxyz, q0, tol, max_iters, min_step, pinv_reg,
+                                nullspace_gain, line_search_alpha, line_search_beta, line_search_max_steps);
   }
 
   // The IK for a live command: the joints that bring the flange as close as the bounds and the self-collision
@@ -480,12 +490,7 @@ class Robot {
 
   Vector7d inverse_kinematics_with_limits(const Eigen::Ref<const Vector7d>& flange_pose_wxyz,
                                           const Eigen::Ref<const Vector7d>& q0, double max_step) {
-    franka::RobotState st = read_robot_state_();
-    const auto kinematics = [&](const Vector7d& q) {
-      st.q = to_std_array7_(q);
-      return ToolKinematics{flange_pose_matrix_(st), flange_jacobian_(st)};
-    };
-    return solve_pose_ik(kinematics, flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik,
+    return solve_pose_ik(flange_kinematics_(), flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik,
                          gripper_.to_commanded());
   }
 
@@ -501,6 +506,15 @@ private:
   Eigen::Matrix4d flange_pose_matrix_(const franka::RobotState& st) const {
     const auto T_data = model_->pose(franka::Frame::kFlange, st);
     return Eigen::Map<const Eigen::Matrix4d>(T_data.data());
+  }
+
+  // The flange at given joints, with the rest of the robot state as it is now.
+  std::function<ToolKinematics(const Vector7d&)> flange_kinematics_() {
+    return [this, base = read_robot_state_()](const Vector7d& q) {
+      franka::RobotState st = base;
+      st.q = to_std_array7_(q);
+      return ToolKinematics{flange_pose_matrix_(st), flange_jacobian_(st)};
+    };
   }
 
   SpatialJacobian flange_jacobian_(const franka::RobotState& st) const {

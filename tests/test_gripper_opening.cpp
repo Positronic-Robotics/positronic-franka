@@ -209,6 +209,63 @@ void the_deepest_pass_is_that_of_the_measured_fingertip() {
   robot.stop();
 }
 
+// The open fingertip rests 2 mm over the desk, and the closed one would be 13 mm past it. A wall is far away.
+WorkspaceBounds a_desk_under_the_open_fingertip() {
+  const double height = tip_height(hand_down(), 0.0) + 0.013;
+  return WorkspaceBounds({{"wall", sk::SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.9, 0.0, 0.0},
+                          {"desk", sk::SideKind::kSurface, Eigen::Vector3d::UnitZ(), -height, 0.0, 0.0}});
+}
+
+double over_a_desk_under_the_open_fingertip(const Vector7d& q, double opening) {
+  return tip_height(q, opening) - (tip_height(hand_down(), 0.0) + 0.013);
+}
+
+void a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk() {
+  for (const positronic_franka::ControlMode& mode :
+       {positronic_franka::ControlMode(InternalImpedance{}), positronic_franka::ControlMode(SoftwareImpedance{})}) {
+    Robot robot = robot_over(a_desk_under_the_open_fingertip(), mode);
+    robot.set_gripper_opening(1.0, 1.0);
+    robot.set_target_joints(hand_down());
+    check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the arm does not come to rest");
+    check(!robot.make_room_for_the_gripper(), "an open gripper with room moves the arm");
+    robot.set_gripper_opening(1.0, 0.0);
+    check(robot.make_room_for_the_gripper(), "a close past the desk does not move the arm");
+    const Vector7d target = *robot.state().committed_target;
+    const double height = over_a_desk_under_the_open_fingertip(target, 0.0);
+    check(std::abs(height) < TOLERANCE, "the closed tip ends " + std::to_string(height) + " m over the desk");
+    const Vector7d before = flange_pose_at(hand_down());
+    const Vector7d after = flange_pose_at(target);
+    check((after.head<2>() - before.head<2>()).norm() < 1e-4, "the hand moves to the side");
+    check(std::abs(after.tail<4>().dot(before.tail<4>())) > 1.0 - 1e-7, "the hand turns");
+    robot.set_gripper_opening(1.0, 0.0);
+    check(!robot.make_room_for_the_gripper(), "a move in flight gives way to a new one");
+    check(wait_until([&] {
+            robot.set_gripper_opening(0.0, 0.0);
+            return robot.goal().status == GoalStatus::REACHED;
+          }),
+          "the arm does not reach the raised joints");
+    check(!robot.make_room_for_the_gripper(), "a closed gripper with room moves the arm");
+    robot.stop();
+  }
+}
+
+void a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm() {
+  struct Rest {
+    std::string gripper;
+    double desk_below;
+    std::optional<std::pair<double, double>> report;
+  };
+  for (const Rest& c : std::vector<Rest>{{"a close high over the desk", 0.01, {{1.0, 0.0}}},
+                                         {"a close that stops before the desk", -0.013, {{1.0, 0.9}}},
+                                         {"an open at the desk", -0.005, {{0.0, 1.0}}},
+                                         {"no report", -0.013, std::nullopt}}) {
+    Robot robot = robot_over(a_desk(c.desk_below), InternalImpedance{});
+    if (c.report) robot.set_gripper_opening(c.report->first, c.report->second);
+    check(!robot.make_room_for_the_gripper(), c.gripper + " moves the arm");
+    robot.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +279,10 @@ int main() {
       {"a_gripper_that_closes_on_the_way_down_stops_the_move_before_its_closed_fingertip_passes_the_desk",
        a_gripper_that_closes_on_the_way_down_stops_the_move_before_its_closed_fingertip_passes_the_desk},
       {"the_deepest_pass_is_that_of_the_measured_fingertip", the_deepest_pass_is_that_of_the_measured_fingertip},
+      {"a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk",
+       a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk},
+      {"a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm",
+       a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
