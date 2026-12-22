@@ -561,7 +561,8 @@ private:
           if (goal_in_flight != 0) {
             const Arrival outcome = arrival_(Eigen::Map<const Vector7d>(pos.data()),
                                              Eigen::Map<const Vector7d>(st.q.data()),
-                                             Eigen::Map<const Vector7d>(st.dq.data()), traj.active(),
+                                             Eigen::Map<const Vector7d>(st.dq.data()),
+                                             traj.active() || press_limit.lifts(traj),
                                              period.toSec(), deadline_s, elapsed_s);
             if (settle_on_arrival_(goal_in_flight, outcome)) {
               goal_in_flight = 0;
@@ -1111,8 +1112,8 @@ private:
   }
 
   // One tick of the press limit of the position loop: the pace for the plan to `target`. A target that yields takes the
-  // place of `target`, and the move `goal` ends BOUNDED there. When the planner refuses it, the arm brakes to rest.
-  // Reads the rows of record_deepest_.
+  // place of `target`, and the move `goal` ends BOUNDED there. A lift does neither. When the planner refuses the
+  // target, the arm brakes to rest. Reads the rows of record_deepest_.
   double limit_the_press_(LoopGuard& guard, const franka::RobotState& st, PlanPressLimit& press_limit,
                           TrajectoryGenerator& traj, PlanCheck& plan_check, std::uint64_t goal, Vector7d& target) {
     const PressTick tick =
@@ -1130,8 +1131,10 @@ private:
       brake_before_a_floor_(tick.yields_at, traj, guard.version, goal, target);
       return 1.0;
     }
-    end_the_move_short_(goal, target, *tick.yielded, tick.yields_at, guard.version);
-    target = *tick.yielded;
+    if (!tick.on_the_way) {
+      end_the_move_short_(goal, target, *tick.yielded, tick.yields_at, guard.version);
+      target = *tick.yielded;
+    }
     brake_at_a_pass_(plan_check.start(*guard.target, traj), guard, plan_check, traj, goal, target);
     return 1.0;
   }

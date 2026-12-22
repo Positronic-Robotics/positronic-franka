@@ -12,6 +12,8 @@
     joint stiffness times the distance of the arm from its reference, and the external wrench of libfranka.
   - At 85 % of the cap the target yields: it moves up along the normal of the side to a press of 80 %, and the move ends
     `BOUNDED`. The arm still slides along the side, and gives way when the gripper closes against a desk.
+  - When the limit stops the arm on the way to a target that needs no such press, the arm lifts the pad by 1 mm and goes
+    on to the target.
   - Lower than 10 mm over the side, a pad goes down only with a force reading. A wrench that is not finite, or all zero
     as libfranka gives it near a singularity, stops it.
 
