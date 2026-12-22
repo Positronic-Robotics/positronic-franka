@@ -1252,7 +1252,7 @@ void a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move() {
 
 // The pose folds the arm onto itself, inside its joint limits. The box holds nothing, so the move ends REACHED.
 void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self() {
-  Robot robot = make_robot();
+  Robot robot = make_robot(10.0);
   go_over_the_desk(robot);
   check(robot.state().guard.bindings.empty(), "a pose over the desk counts a binding");
   Vector7d folded = pose_over_the_desk(0.05);
