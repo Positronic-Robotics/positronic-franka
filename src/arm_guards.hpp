@@ -25,19 +25,6 @@ struct ArmGuards {
   std::shared_ptr<const sk::Guard> box;
 };
 
-// `chain` with each joint limit inside FR3_JOINT_LOWER_LIMITS to IK_JOINT_UPPER_LIMITS, so a slide keeps joint 4 at or
-// below its IK bound.
-inline sk::Chain in_ik_joint_box(const sk::Chain& chain) {
-  std::vector<sk::Link> links = chain.links();
-  for (sk::Link& link : links)
-    if (link.joint >= 0) {
-      const auto j = static_cast<size_t>(link.joint);
-      link.lower = std::max(link.lower, FR3_JOINT_LOWER_LIMITS[j]);
-      link.upper = std::min(link.upper, IK_JOINT_UPPER_LIMITS[j]);
-    }
-  return sk::Chain(std::move(links));
-}
-
 // The guards of `model` with `bounds`. The arm base takes the base pose of the bounds. Raises std::invalid_argument
 // for a model whose joints are not the 7 of the FR3, and for bounds on a model with no bounded part.
 inline ArmGuards make_arm_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,

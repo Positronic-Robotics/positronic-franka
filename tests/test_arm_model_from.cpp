@@ -146,7 +146,7 @@ std::pair<Vector7d, double> ik_at_home(double self_clearance) {
   const Vector7d q0 = home();
   const Vector7d target = pose_wxyz(fr3_flange(q0).pose);
   const Vector7d q = positronic_franka::solve_pose_ik(fr3_flange, target, q0, positronic_franka::IK_MAX_JOINT_STEP,
-                                                     *guards.ik);
+                                                     *guards.ik).q;
   const double miss = (fr3_flange(q).pose.block<3, 1>(0, 3) - target.head<3>()).norm() * 1e3;
   std::cout << "  camera self_clearance " << self_clearance << " m: joints off home "
             << (q - q0).cwiseAbs().maxCoeff() << " rad, flange miss " << miss << " mm\n";

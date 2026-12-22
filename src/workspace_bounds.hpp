@@ -129,7 +129,8 @@ class WorkspaceBounds {
 
 // What the guard did since the last set_workspace_bounds, or since the start of the Robot.
 struct GuardReport {
-  // Per side, and SELF_COLLISION_KEY for self-collision: how many targets the guard shortened or braked there.
+  // Per side, and SELF_COLLISION_KEY for the self pairs: how many targets the box, or the arm itself, kept the arm
+  // short of. A target counts once at a side, whether the IK, the clip of the target or a brake held it there.
   std::map<std::string, std::uint64_t> bindings;
   // Per side: how many control-loop ticks that side slowed. The torque loop counts the side that slowed the reference
   // most; the position loop counts the side of its last step down while its velocity scale is below 1.
@@ -151,15 +152,22 @@ class GuardCounts {
   explicit GuardCounts(const std::optional<WorkspaceBounds>& bounds = std::nullopt) {
     if (bounds)
       for (const Side& side : bounds->sides()) keys_.push_back(side.name);
+    holds_ = shared_kinematics::HoldCount(keys_);
     keys_.push_back(SELF_COLLISION_KEY);
-    bindings_.assign(keys_.size(), 0);
     slowed_ticks_.assign(keys_.size(), 0);
     deepest_.assign(keys_.size(), 0.0);
     pressed_ticks_.assign(keys_.size(), 0);
     peak_press_.assign(keys_.size(), 0.0);
   }
 
-  void count_binding(std::string_view key) { ++bindings_[at_(key)]; }
+  // The next bindings are those of a new target.
+  void start_target() { holds_.start_command(); }
+  void count_binding(std::string_view key) {
+    if (key == SELF_COLLISION_KEY)
+      holds_.hold_at_self();
+    else
+      holds_.hold_at(key);
+  }
   void count_slowed(std::string_view side) { ++slowed_ticks_[at_(side)]; }
   void record_depth(std::string_view side, double past_floor) {
     if (!(past_floor > 0.0)) return;
@@ -177,8 +185,10 @@ class GuardCounts {
   // The report, with an entry for each key that a count reached.
   GuardReport report() const {
     GuardReport out;
+    for (const auto& [side, count] : holds_.sides())
+      if (count > 0) out.bindings.emplace(side, count);
+    if (holds_.self_pairs() > 0) out.bindings.emplace(SELF_COLLISION_KEY, holds_.self_pairs());
     for (std::size_t i = 0; i < keys_.size(); ++i) {
-      if (bindings_[i] > 0) out.bindings.emplace(keys_[i], bindings_[i]);
       if (slowed_ticks_[i] > 0) out.slowed_ticks.emplace(keys_[i], slowed_ticks_[i]);
       if (deepest_[i] > 0.0) out.deepest.emplace(keys_[i], deepest_[i]);
       if (pressed_ticks_[i] > 0) out.pressed_ticks.emplace(keys_[i], pressed_ticks_[i]);
@@ -195,7 +205,7 @@ class GuardCounts {
   }
 
   std::vector<std::string> keys_;
-  std::vector<std::uint64_t> bindings_;
+  shared_kinematics::HoldCount holds_;
   std::vector<std::uint64_t> slowed_ticks_;
   std::vector<double> deepest_;
   std::vector<std::uint64_t> pressed_ticks_;

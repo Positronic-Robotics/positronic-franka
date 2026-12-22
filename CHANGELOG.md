@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+- `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as
+  `PoseIkAnswer(q, held_by)`. `held_by` names each side of the box, and `self` for the self pairs, that keeps the flange
+  more than 1 mm (with 1 m per rad) short of the pose. A pose out of reach, or at a joint limit, names none.
+- `Robot.set_target_joints(..., held_by=...)` takes those names with the joints. A move that a side holds ends
+  `BOUNDED`. A name that is neither a side of the bounds nor `self` raises `ValueError`.
+
+### Changed
+- **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
+  step did it: the IK (from `held_by`), the clip of the target or a brake. A target counts once at a side. Before, it
+  counted only the clip and the brake. The IK keeps each part 1 cm above its floor at a side, so a pose past a side
+  counted 0.
+- `inverse_kinematics_with_limits` solves with `shared_kinematics.ReachSolver`, on the kinematics that the robot
+  reports. The answers do not change by more than 1e-7 rad.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with
