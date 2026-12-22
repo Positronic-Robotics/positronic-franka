@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as `PoseIkAnswer(q, held_by)`.
+  `held_by` names the sides of the box that keep the flange more than 1 mm (with 1 m per rad) from where the IK takes
+  it without that side. A pose that the arm misses for another reason, such as its reach, names no side.
+- `Robot.set_target_joints(..., held_by=...)` takes those sides with the joints. The move then ends `BOUNDED` where it
+  would end `REACHED`, and `State.ik_holds` counts the hold per side. A run of targets that a side holds counts once,
+  at any command rate. Before, no count showed such a hold: the IK keeps each part 1 cm above its floor at a side, so
+  the guard shortens nothing and `State.bindings` stays 0. `bindings` does not change. A caller that gives no `held_by`
+  gets the same moves, statuses and counts as before.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with

@@ -95,7 +95,8 @@ enum class GoalStatus {
   // `Goal::reason` says which. The arm may still be braking when this appears; read `state()` if
   // that matters.
   ABORTED,
-  // The arm settled at the committed target, which the guard shortened from the commanded target.
+  // The arm settled at the committed target, which the guard shortened from the commanded target, or which the IK held
+  // at a side short of the commanded pose.
   BOUNDED,
 };
 
@@ -286,8 +287,11 @@ class Robot {
   // `deadline_s` bounds the move: it ABORTS if the arm has not settled by then. An argument, not a
   // constant, because reach, gains and payload decide what is reasonable and only the caller knows
   // them.
-  void set_target_joints(const Eigen::Ref<const Vector7d>& q_target,
-                         double deadline_s = DEFAULT_MOVE_DEADLINE_S) {
+  //
+  // `held_by` names the sides that hold q_target short of a commanded pose, as solve_pose gives them: the move then
+  // ends BOUNDED, and the guard report counts the hold.
+  void set_target_joints(const Eigen::Ref<const Vector7d>& q_target, double deadline_s = DEFAULT_MOVE_DEADLINE_S,
+                         const std::vector<std::string>& held_by = {}) {
     // A torque-mode target becomes the reference verbatim, so a NaN here would become NaN torques.
     if (!q_target.allFinite()) {
       throw std::invalid_argument("q_target must be finite");
@@ -297,8 +301,9 @@ class Robot {
     if (!std::isfinite(deadline_s) || deadline_s <= 0.0) {
       throw std::invalid_argument("deadline_s must be finite and strictly positive");
     }
+    check_sides_(held_by);
     const GuardedTarget guarded = guard_target_(q_target);
-    const bool bounded = guarded.q != q_target;
+    const bool bounded = guarded.q != q_target || !held_by.empty();
     std::uint64_t goal_id = 0;
     if (!control_running_.load()) {
       if (control_thread_.joinable()) {
@@ -383,6 +388,7 @@ class Robot {
       std::lock_guard<std::mutex> lk(guard_mutex_);
       committed_target_ = guarded.q;
       for (const std::string& key : guarded.bound) guard_counts_.count_binding(key);
+      guard_counts_.count_ik_holds(held_by);
     }
     {
       std::lock_guard<std::mutex> lk(target_mutex_);
@@ -467,19 +473,29 @@ class Robot {
   // The IK for a live command: the joints that bring the flange as close as the bounds and the self-collision
   // clearance allow to flange_pose_wxyz, from the measured joints.
   Vector7d inverse_kinematics_with_limits(const Eigen::Ref<const Vector7d>& flange_pose_wxyz) {
-    const franka::RobotState base = read_robot_state_();
-    return inverse_kinematics_with_limits(flange_pose_wxyz, Eigen::Map<const Vector7d>(base.q.data()),
-                                          IK_MAX_JOINT_STEP);
+    return solve_pose(flange_pose_wxyz).q;
   }
 
   Vector7d inverse_kinematics_with_limits(const Eigen::Ref<const Vector7d>& flange_pose_wxyz,
                                           const Eigen::Ref<const Vector7d>& q0, double max_step) {
+    return solve_pose(flange_pose_wxyz, q0, max_step).q;
+  }
+
+  // The answer of inverse_kinematics_with_limits, with the sides that hold it short of flange_pose_wxyz. Give both to
+  // set_target_joints.
+  PoseIkAnswer solve_pose(const Eigen::Ref<const Vector7d>& flange_pose_wxyz) {
+    const franka::RobotState base = read_robot_state_();
+    return solve_pose(flange_pose_wxyz, Eigen::Map<const Vector7d>(base.q.data()), IK_MAX_JOINT_STEP);
+  }
+
+  PoseIkAnswer solve_pose(const Eigen::Ref<const Vector7d>& flange_pose_wxyz, const Eigen::Ref<const Vector7d>& q0,
+                          double max_step) {
     franka::RobotState st = read_robot_state_();
     const auto kinematics = [&](const Vector7d& q) {
       st.q = to_std_array7_(q);
       return ToolKinematics{flange_pose_matrix_(st), flange_jacobian_(st)};
     };
-    return solve_pose_ik(kinematics, flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik);
+    return solve_pose_ik_with_holds(kinematics, flange_pose_wxyz, q0, max_step, *guards_snapshot_().ik);
   }
 
 private:
@@ -1048,6 +1064,17 @@ private:
     GuardedTarget out{q, clip.bound_sides, from};
     if (clip.self_bound) out.bound.push_back(SELF_COLLISION_KEY);
     return out;
+  }
+
+  // Raises std::invalid_argument for a name in `held_by` that is no side of the bounds in force.
+  void check_sides_(const std::vector<std::string>& held_by) {
+    std::lock_guard<std::mutex> lk(guard_mutex_);
+    for (const std::string& name : held_by) {
+      const auto is_named = [&name](const Side& side) { return side.name == name; };
+      if (!workspace_bounds_ ||
+          std::none_of(workspace_bounds_->sides().begin(), workspace_bounds_->sides().end(), is_named))
+        throw std::invalid_argument("held_by names '" + name + "', which is no side of the workspace bounds");
+    }
   }
 
   // The guards of the loop of the control mode in force.

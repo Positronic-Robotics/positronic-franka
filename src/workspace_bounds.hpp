@@ -131,6 +131,9 @@ class WorkspaceBounds {
 struct GuardReport {
   // Per side, and SELF_COLLISION_KEY for self-collision: how many targets the guard shortened or braked there.
   std::map<std::string, std::uint64_t> bindings;
+  // Per side: how many times the IK held the tool there, short of the commanded pose. A run of targets that the side
+  // holds counts once.
+  std::map<std::string, std::uint64_t> ik_holds;
   // Per side: how many control-loop ticks that side slowed. The torque loop counts the side that slowed the reference
   // most; the position loop counts the side of its last step down while its velocity scale is below 1.
   std::map<std::string, std::uint64_t> slowed_ticks;
@@ -153,6 +156,7 @@ class GuardCounts {
       for (const Side& side : bounds->sides()) keys_.push_back(side.name);
     keys_.push_back(SELF_COLLISION_KEY);
     bindings_.assign(keys_.size(), 0);
+    ik_holds_.assign(keys_.size(), 0);
     slowed_ticks_.assign(keys_.size(), 0);
     deepest_.assign(keys_.size(), 0.0);
     pressed_ticks_.assign(keys_.size(), 0);
@@ -160,6 +164,13 @@ class GuardCounts {
   }
 
   void count_binding(std::string_view key) { ++bindings_[at_(key)]; }
+  // Takes the sides that hold the IK answer of a new target, none for a joint target. A side that did not hold the
+  // target before starts a hold.
+  void count_ik_holds(const std::vector<std::string>& held_by) {
+    for (const std::string& side : held_by)
+      if (std::find(held_by_.begin(), held_by_.end(), side) == held_by_.end()) ++ik_holds_[at_(side)];
+    held_by_ = held_by;
+  }
   void count_slowed(std::string_view side) { ++slowed_ticks_[at_(side)]; }
   void record_depth(std::string_view side, double past_floor) {
     if (!(past_floor > 0.0)) return;
@@ -179,6 +190,7 @@ class GuardCounts {
     GuardReport out;
     for (std::size_t i = 0; i < keys_.size(); ++i) {
       if (bindings_[i] > 0) out.bindings.emplace(keys_[i], bindings_[i]);
+      if (ik_holds_[i] > 0) out.ik_holds.emplace(keys_[i], ik_holds_[i]);
       if (slowed_ticks_[i] > 0) out.slowed_ticks.emplace(keys_[i], slowed_ticks_[i]);
       if (deepest_[i] > 0.0) out.deepest.emplace(keys_[i], deepest_[i]);
       if (pressed_ticks_[i] > 0) out.pressed_ticks.emplace(keys_[i], pressed_ticks_[i]);
@@ -196,6 +208,9 @@ class GuardCounts {
 
   std::vector<std::string> keys_;
   std::vector<std::uint64_t> bindings_;
+  std::vector<std::uint64_t> ik_holds_;
+  // The sides that hold the IK answer of the last target.
+  std::vector<std::string> held_by_;
   std::vector<std::uint64_t> slowed_ticks_;
   std::vector<double> deepest_;
   std::vector<std::uint64_t> pressed_ticks_;

@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -49,6 +51,9 @@ constexpr double IK_POSTURE_PULL_PER_COMMAND = 0.02;
 constexpr double IK_SELF_COLLISION_PUSH_CLEARANCE = 0.10;
 // Within this distance above its floor at a side, the IK pushes a bounded part away from the side.
 constexpr double IK_PLANE_PUSH_BAND = 0.01;
+// A side holds the IK answer when it keeps the tool more than this from where the solve goes without it, m, with 1 m
+// per rad.
+constexpr double IK_HOLD_TOLERANCE = 0.001;
 
 // The damped IK stops when the norm of the pose error is below this value, or after DAMPED_IK_MAX_ITERATIONS steps.
 constexpr double DAMPED_IK_TOLERANCE = 1e-4;
@@ -256,13 +261,20 @@ inline Vector7d stop_before_self_collision(const Vector7d& from, const Vector7d&
   return fr3_self_guard().clip(from, to).q;
 }
 
+// The joints of the live IK, and the sides of the box that hold the tool short of the target.
+struct PoseIkAnswer {
+  Vector7d q;
+  std::vector<std::string> held_by;
+};
+
 // Joints that put the tool as close as the bounds allow to `target_pose_wxyz` (tx, ty, tz, qw, qx, qy, qz).
 // Each joint stays within the FR3 limits and within `max_step` of q0; near a singularity the move q - q0 is damped.
 // The solve pushes the self pairs and the bounded parts of `guard` away from their floors. Then the move from q0, or
-// from its nearest point within the FR3 limits, stops at the clip of `guard`.
+// from its nearest point within the FR3 limits, stops at the clip of `guard`. A side holds the answer when its push
+// keeps the tool more than IK_HOLD_TOLERANCE back, or when the clip stops the move there.
 template <typename Kinematics>
-Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vector7d>& target_pose_wxyz,
-                       const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard) {
+PoseIkAnswer solve_pose_ik_with_holds(const Kinematics& kinematics, const Eigen::Ref<const Vector7d>& target_pose_wxyz,
+                                      const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard) {
   constexpr int kMaxIterations = 60;
   constexpr double kStepTolerance = 1e-9;  // rad
   // Keeps each Gauss-Newton step finite at an exact singularity; it vanishes at the fixed point.
@@ -304,10 +316,12 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
     throw std::invalid_argument("no joints are within max_step of q0 and inside the FR3 limits");
   const Vector7d start = q0.cwiseMax(lower).cwiseMin(upper);
 
-  // One push term: how far a check is inside its push band (negative) and its gradient in the joints.
+  // One push term: how far a check is inside its push band (negative), its gradient in the joints, and the side of the
+  // box that pushes; empty for a self pair.
   struct Push {
     double inside;
     Vector7d gradient;
+    std::string side;
   };
   // One iterate: its kinematics, its push terms, and the cost that the Gauss-Newton step models.
   struct Iterate {
@@ -323,11 +337,11 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
     std::vector<Push> pushes;
     for (std::size_t k = 0; k < rows.pairs.size(); ++k) {
       const double push = self_pair_push_clearance(guard, k);
-      if (rows.pairs[k].clearance < push) pushes.push_back({rows.pairs[k].clearance - push, rows.pairs[k].gradient});
+      if (rows.pairs[k].clearance < push) pushes.push_back({rows.pairs[k].clearance - push, rows.pairs[k].gradient, {}});
     }
     for (const sk::PlaneDistance& plane : rows.planes)
       if (plane.distance < plane.floor + IK_PLANE_PUSH_BAND)
-        pushes.push_back({plane.distance - plane.floor - IK_PLANE_PUSH_BAND, plane.gradient});
+        pushes.push_back({plane.distance - plane.floor - IK_PLANE_PUSH_BAND, plane.gradient, plane.side});
     return pushes;
   };
   const auto iterate_at = [&](const Vector7d& q) {
@@ -338,6 +352,25 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
                     w_sq * x.posture_residual * x.posture_residual);
     for (const Push& push : x.pushes) x.cost += 0.5 * kCollisionWeightSq * push.inside * push.inside;
     return x;
+  };
+  // The Gauss-Newton step from an iterate, and the slope of the cost along it.
+  struct Step {
+    Vector7d d;
+    double slope;
+  };
+  // With `without`, the step leaves out the pushes of that side.
+  const auto step_from = [&](const Iterate& at, const std::string* without = nullptr) {
+    const SpatialJacobian& J = at.k.jacobian;
+    Matrix7d H = J.transpose() * J + (mu_sq + kLevenberg) * Matrix7d::Identity() +
+                 w_sq * null_direction * null_direction.transpose();
+    Vector7d g = J.transpose() * at.e + mu_sq * (at.q - q0) + w_sq * at.posture_residual * null_direction;
+    for (const Push& push : at.pushes) {
+      if (without && push.side == *without) continue;
+      H += kCollisionWeightSq * push.gradient * push.gradient.transpose();
+      g += kCollisionWeightSq * push.inside * push.gradient;
+    }
+    const Vector7d d = minimize_on_box(H, g, lower - at.q, upper - at.q);
+    return Step{d, g.dot(d)};
   };
   // A backtracking step lowers the cost by at least kSufficientDecrease of the slope's prediction, in at most
   // kLineSearchSteps trials.
@@ -351,19 +384,12 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
   const auto descend = [&](bool backtrack) {
     Iterate at = iterate_at(start);
     for (int it = 0; it < kMaxIterations; ++it) {
-      const SpatialJacobian& J = at.k.jacobian;
-      Matrix7d H = J.transpose() * J + (mu_sq + kLevenberg) * Matrix7d::Identity() +
-                   w_sq * null_direction * null_direction.transpose();
-      Vector7d g = J.transpose() * at.e + mu_sq * (at.q - q0) + w_sq * at.posture_residual * null_direction;
-      for (const Push& push : at.pushes) {
-        H += kCollisionWeightSq * push.gradient * push.gradient.transpose();
-        g += kCollisionWeightSq * push.inside * push.gradient;
-      }
-      const Vector7d d = minimize_on_box(H, g, lower - at.q, upper - at.q);
+      const Step step = step_from(at);
+      const Vector7d& d = step.d;
       if (d.norm() < kStepTolerance) return Descent{(at.q + d).cwiseMax(lower).cwiseMin(upper), true};
       double part = 1.0;
       Iterate next = iterate_at((at.q + d).cwiseMax(lower).cwiseMin(upper));
-      const auto too_high = [&] { return backtrack && next.cost > at.cost + kSufficientDecrease * part * g.dot(d); };
+      const auto too_high = [&] { return backtrack && next.cost > at.cost + kSufficientDecrease * part * step.slope; };
       for (int ls = 1; ls < kLineSearchSteps && too_high(); ++ls) {
         part *= 0.5;
         next = iterate_at((at.q + part * d).cwiseMax(lower).cwiseMin(upper));
@@ -376,7 +402,25 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
   // Full steps can overshoot the push and cycle without settling; the backtracking descent then gives the answer.
   Descent answer = descend(false);
   if (!answer.settled) answer = descend(true);
-  return guard.clip(start, answer.q).q;
+
+  std::vector<std::string> held_by;
+  const auto hold_at = [&](const std::string& side) {
+    if (std::find(held_by.begin(), held_by.end(), side) == held_by.end()) held_by.push_back(side);
+  };
+  const Iterate at = iterate_at(answer.q);
+  for (const Push& push : at.pushes)
+    if (!push.side.empty() && (at.k.jacobian * step_from(at, &push.side).d).norm() > IK_HOLD_TOLERANCE)
+      hold_at(push.side);
+  const sk::ClipResult clip = guard.clip(start, answer.q);
+  if (clip.q != answer.q)
+    for (const std::string& side : clip.bound_sides) hold_at(side);
+  return {clip.q, std::move(held_by)};
+}
+
+template <typename Kinematics>
+Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vector7d>& target_pose_wxyz,
+                       const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard) {
+  return solve_pose_ik_with_holds(kinematics, target_pose_wxyz, q0, max_step, guard).q;
 }
 
 // solve_pose_ik on the FR3 self pairs, with no box.
