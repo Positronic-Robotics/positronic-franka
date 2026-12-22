@@ -11,6 +11,10 @@
   at any command rate. Before, no count showed such a hold: the IK keeps each part 1 cm above its floor at a side, so
   the guard shortens nothing and `State.bindings` stays 0. `bindings` does not change. A caller that gives no `held_by`
   gets the same moves, statuses and counts as before.
+- `PoseIkAnswer.held_by` also holds `"self"` where the pushes that keep the arm links apart, taken together, keep the
+  flange more than 1 mm from where the IK takes it without them. `State.ik_holds["self"]` counts each run of such
+  targets once. `"self"` alone does not change how the move ends: it still ends `REACHED`. `State.bindings["self"]`
+  does not change.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the

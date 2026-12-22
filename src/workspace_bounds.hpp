@@ -131,8 +131,8 @@ class WorkspaceBounds {
 struct GuardReport {
   // Per side, and SELF_COLLISION_KEY for self-collision: how many targets the guard shortened or braked there.
   std::map<std::string, std::uint64_t> bindings;
-  // Per side: how many times the IK held the tool there, short of the commanded pose. A run of targets that the side
-  // holds counts once.
+  // Per side, and SELF_COLLISION_KEY for the self pairs: how many times the IK held the tool there, short of the
+  // commanded pose. A run of held targets counts once.
   std::map<std::string, std::uint64_t> ik_holds;
   // Per side: how many control-loop ticks that side slowed. The torque loop counts the side that slowed the reference
   // most; the position loop counts the side of its last step down while its velocity scale is below 1.
@@ -164,11 +164,11 @@ class GuardCounts {
   }
 
   void count_binding(std::string_view key) { ++bindings_[at_(key)]; }
-  // Takes the sides that hold the IK answer of a new target, none for a joint target. A side that did not hold the
+  // Takes the keys that hold the IK answer of a new target, none for a joint target. A key that did not hold the
   // target before starts a hold.
   void count_ik_holds(const std::vector<std::string>& held_by) {
-    for (const std::string& side : held_by)
-      if (std::find(held_by_.begin(), held_by_.end(), side) == held_by_.end()) ++ik_holds_[at_(side)];
+    for (const std::string& key : held_by)
+      if (std::find(held_by_.begin(), held_by_.end(), key) == held_by_.end()) ++ik_holds_[at_(key)];
     held_by_ = held_by;
   }
   void count_slowed(std::string_view side) { ++slowed_ticks_[at_(side)]; }
@@ -209,7 +209,7 @@ class GuardCounts {
   std::vector<std::string> keys_;
   std::vector<std::uint64_t> bindings_;
   std::vector<std::uint64_t> ik_holds_;
-  // The sides that hold the IK answer of the last target.
+  // The keys that hold the IK answer of the last target.
   std::vector<std::string> held_by_;
   std::vector<std::uint64_t> slowed_ticks_;
   std::vector<double> deepest_;

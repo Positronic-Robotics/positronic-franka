@@ -288,8 +288,8 @@ class Robot {
   // constant, because reach, gains and payload decide what is reasonable and only the caller knows
   // them.
   //
-  // `held_by` names the sides that hold q_target short of a commanded pose, as solve_pose gives them: the move then
-  // ends BOUNDED, and the guard report counts the hold.
+  // `held_by` names what holds q_target short of a commanded pose, as solve_pose gives it, and the guard report counts
+  // the hold. With a side in it the move ends BOUNDED. SELF_COLLISION_KEY alone does not change how the move ends.
   void set_target_joints(const Eigen::Ref<const Vector7d>& q_target, double deadline_s = DEFAULT_MOVE_DEADLINE_S,
                          const std::vector<std::string>& held_by = {}) {
     // A torque-mode target becomes the reference verbatim, so a NaN here would become NaN torques.
@@ -303,7 +303,9 @@ class Robot {
     }
     check_sides_(held_by);
     const GuardedTarget guarded = guard_target_(q_target);
-    const bool bounded = guarded.q != q_target || !held_by.empty();
+    const bool held_at_a_side = std::any_of(held_by.begin(), held_by.end(),
+                                            [](const std::string& key) { return key != SELF_COLLISION_KEY; });
+    const bool bounded = guarded.q != q_target || held_at_a_side;
     std::uint64_t goal_id = 0;
     if (!control_running_.load()) {
       if (control_thread_.joinable()) {
@@ -481,7 +483,7 @@ class Robot {
     return solve_pose(flange_pose_wxyz, q0, max_step).q;
   }
 
-  // The answer of inverse_kinematics_with_limits, with the sides that hold it short of flange_pose_wxyz. Give both to
+  // The answer of inverse_kinematics_with_limits, with what holds it short of flange_pose_wxyz. Give both to
   // set_target_joints.
   PoseIkAnswer solve_pose(const Eigen::Ref<const Vector7d>& flange_pose_wxyz) {
     const franka::RobotState base = read_robot_state_();
@@ -1066,10 +1068,12 @@ private:
     return out;
   }
 
-  // Raises std::invalid_argument for a name in `held_by` that is no side of the bounds in force.
+  // Raises std::invalid_argument for a name in `held_by` that is neither a side of the bounds in force nor
+  // SELF_COLLISION_KEY.
   void check_sides_(const std::vector<std::string>& held_by) {
     std::lock_guard<std::mutex> lk(guard_mutex_);
     for (const std::string& name : held_by) {
+      if (name == SELF_COLLISION_KEY) continue;
       const auto is_named = [&name](const Side& side) { return side.name == name; };
       if (!workspace_bounds_ ||
           std::none_of(workspace_bounds_->sides().begin(), workspace_bounds_->sides().end(), is_named))

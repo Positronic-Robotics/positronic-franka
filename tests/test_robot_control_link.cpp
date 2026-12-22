@@ -1156,6 +1156,28 @@ void a_run_of_poses_that_the_ik_holds_at_a_side_counts_one_hold_there_and_ends_b
   robot.stop();
 }
 
+// The pose folds the arm onto itself, inside its joint limits. The IK keeps the arm links apart, so the guard passes
+// the answer whole and counts no binding. The box holds nothing, so the move ends REACHED.
+void a_run_of_poses_that_the_ik_holds_to_keep_the_links_apart_counts_one_hold_at_self() {
+  Robot robot = make_robot();
+  go_over_the_desk(robot);
+  const Vector7d away = pose_over_the_desk(0.05);
+  Vector7d folded = away;
+  folded.head<3>() << 0.05, 0.0, 0.10;
+  using Holds = std::map<std::string, std::uint64_t>;
+  const auto holds = [&] { return robot.state().guard.ik_holds; };
+  check(holds().empty(), "a pose over the desk counts as a hold");
+  for (int i = 0; i < 20; ++i) check(move_to_pose(robot, folded) == GoalStatus::REACHED, "a held move ends BOUNDED");
+  check((flange_pose_at(robot.state().q) - folded).head<3>().norm() > 0.02, "the arm reaches the folded pose");
+  check(robot.state().guard.bindings.empty(), "the guard cut the IK answer");
+  check(holds() == Holds{{positronic_franka::SELF_COLLISION_KEY, 1}}, "a run of held poses is not one hold");
+  for (int i = 0; i < 5; ++i) move_to_pose(robot, away);
+  move_to_pose(robot, folded);
+  for (int i = 0; i < 5; ++i) move_to_pose(robot, folded);
+  check(holds() == Holds{{positronic_franka::SELF_COLLISION_KEY, 2}}, "a second run is not a second hold");
+  robot.stop();
+}
+
 // The arm stops short of a pose out of its reach, far from the desk.
 void a_pose_out_of_reach_that_no_side_limits_counts_no_hold() {
   Robot robot = make_bounded_robot(WorkspaceBounds(desk_at_the_base()), InternalImpedance{}, false, 10.0);
@@ -1752,6 +1774,8 @@ int main() {
        the_ik_keeps_the_parts_inside_the_wall_and_moves_toward_the_target},
       {"a_run_of_poses_that_the_ik_holds_at_a_side_counts_one_hold_there_and_ends_bounded",
        a_run_of_poses_that_the_ik_holds_at_a_side_counts_one_hold_there_and_ends_bounded},
+      {"a_run_of_poses_that_the_ik_holds_to_keep_the_links_apart_counts_one_hold_at_self",
+       a_run_of_poses_that_the_ik_holds_to_keep_the_links_apart_counts_one_hold_at_self},
       {"a_pose_out_of_reach_that_no_side_limits_counts_no_hold",
        a_pose_out_of_reach_that_no_side_limits_counts_no_hold},
       {"only_a_side_that_keeps_the_tool_more_than_1_mm_short_holds_the_ik",
