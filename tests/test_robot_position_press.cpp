@@ -449,6 +449,19 @@ void a_low_hand_slides_along_the_desk() {
   check(most < 1.2 * CAP, "the slide presses with " + newtons(most));
 }
 
+// The arm on its springs still moves when the loop ends. It comes to rest, so the next loop starts.
+void a_move_starts_after_a_stop_on_the_way() {
+  Rig rig(desk_at(-1.0));
+  rig.robot().set_target_joints(pad_at(0.005));
+  rig.run(0.3);
+  link().tick_freely();
+  rig.robot().stop();
+  rig.robot().set_target_joints(hand_down());
+  for (int i = 0; i < 600 && rig.robot().goal().status == GoalStatus::IN_FLIGHT; ++i)
+    std::this_thread::sleep_for(milliseconds(5));
+  check(rig.robot().goal().status == GoalStatus::REACHED, "the move ends short: " + rig.robot().goal().reason);
+}
+
 // A target up takes the pad off the desk at once.
 void a_target_up_leaves_the_desk() {
   Rig rig(desk_at(0.0));
@@ -493,6 +506,7 @@ int main() {
       {"the_arm_gives_way_to_fingers_that_close_against_the_desk",
        the_arm_gives_way_to_fingers_that_close_against_the_desk},
       {"a_low_hand_slides_along_the_desk", a_low_hand_slides_along_the_desk},
+      {"a_move_starts_after_a_stop_on_the_way", a_move_starts_after_a_stop_on_the_way},
       {"a_target_up_leaves_the_desk", a_target_up_leaves_the_desk},
       {"a_press_allocates_nothing", a_press_allocates_nothing},
   };

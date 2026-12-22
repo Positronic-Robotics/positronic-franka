@@ -531,6 +531,11 @@ class Link {
         link_.in_control_ = false;
         link_.in_callback_ = false;
         if (link_.state_.robot_mode == RobotMode::kMove) link_.state_.robot_mode = RobotMode::kIdle;
+        // Between two control calls the controller of the control box holds the arm at rest.
+        if (link_.desk_) {
+          link_.state_.dq.fill(0.0);
+          link_.tip_speed_ = 0.0;
+        }
       }
       link_.cv_.notify_all();
     }
