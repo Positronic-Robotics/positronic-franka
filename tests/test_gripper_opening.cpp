@@ -17,6 +17,7 @@
 #include "fr3_flange.hpp"
 #include "gripper_opening.hpp"
 #include "robot.hpp"
+#include "room_for_a_close.hpp"
 
 namespace {
 
@@ -266,6 +267,56 @@ void a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm()
   }
 }
 
+void the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side() {
+  struct Sides {
+    std::string sides;
+    Eigen::MatrixX3d normals;
+    Eigen::VectorXd least;
+    std::optional<Eigen::Vector3d> move;
+  };
+  const auto two = [](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    Eigen::MatrixX3d normals(2, 3);
+    normals << a.transpose(), b.transpose();
+    return normals;
+  };
+  const Eigen::Vector3d up = Eigen::Vector3d::UnitZ(), x = Eigen::Vector3d::UnitX();
+  const Eigen::Vector3d slant(std::sqrt(0.75), 0.0, -0.5);
+  const std::vector<Sides> cases = {
+      {"one side", up.transpose(), Eigen::VectorXd::Constant(1, 0.01), 0.01 * up},
+      {"two at a right angle", two(up, x), Eigen::Vector2d(0.01, 0.02), Eigen::Vector3d(0.02, 0.0, 0.01)},
+      {"two normals with the dot product -0.5", two(up, slant), Eigen::Vector2d(0.01, 0.01), 0.02 * (up + slant)},
+      {"a side with room that the move would use up", two(up, slant), Eigen::Vector2d(0.01, -0.002),
+       Eigen::Vector3d(0.003 / std::sqrt(0.75), 0.0, 0.01)},
+      {"two parallel", two(up, up), Eigen::Vector2d(0.01, 0.006), 0.01 * up},
+      {"two parallel with the same need", two(up, up), Eigen::Vector2d(0.01, 0.01), 0.01 * up},
+      {"two that face each other with room between", two(up, -up), Eigen::Vector2d(0.01, -0.012), 0.01 * up},
+      {"two that face each other with too little room", two(up, -up), Eigen::Vector2d(0.01, -0.008), std::nullopt},
+      {"two that face each other and both need room", two(up, -up), Eigen::Vector2d(0.01, 0.01), std::nullopt}};
+  for (const Sides& c : cases) {
+    const std::optional<Eigen::Vector3d> move = positronic_franka::shortest_move(c.normals, c.least);
+    check(move.has_value() == c.move.has_value(), c.sides + ": a move is wrong or missing");
+    if (move) check((*move - *c.move).norm() < 1e-6, c.sides + ": the move is not the shortest");
+  }
+}
+
+// A close over a desk with a side so near over the fingertip that no move makes room at both.
+void a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm() {
+  const double height = tip_height(hand_down(), 0.0) + 0.013;
+  const double under = height + 0.010;
+  sk::ArmModel model = fr3_with_a_fingertip();
+  for (sk::Body& body : model.bodies) body.in_planes = body.capsule.name == "tip";
+  link().reset();
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  link().place(HAND_DOWN);
+  Robot robot("fake", franka::RealtimeConfig::kIgnore, 1.0, InternalImpedance{}, 10.0,
+              WorkspaceBounds({{"desk", sk::SideKind::kSurface, Eigen::Vector3d::UnitZ(), -height, 0.0, 0.0},
+                               {"shelf", sk::SideKind::kSurface, -Eigen::Vector3d::UnitZ(), under, 0.0, 0.0}}),
+              false, model);
+  robot.set_gripper_opening(1.0, 0.0);
+  check(!robot.make_room_for_the_gripper(), "a close with no room between the desk and the shelf moves the arm");
+  robot.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +334,10 @@ int main() {
        a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk},
       {"a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm",
        a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm},
+      {"the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side",
+       the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side},
+      {"a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm",
+       a_close_with_no_move_that_makes_room_at_every_side_does_not_move_the_arm},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

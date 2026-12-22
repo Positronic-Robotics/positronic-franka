@@ -266,7 +266,8 @@ class Robot {
 
   // Commands a move off the sides, when the gripper move of the last report takes a part past its floor at an arm that
   // stands still. The flange keeps its rotation. Returns whether it commands one: not with a move in flight, with no
-  // report in force (the measured and the commanded openings are then the same), or with room for the gripper move.
+  // report in force (the measured and the commanded openings are then the same), with room for the gripper move, or when
+  // no move makes room at every side.
   bool make_room_for_the_gripper() {
     const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
     if (!guard || goal().status == GoalStatus::IN_FLIGHT) return false;

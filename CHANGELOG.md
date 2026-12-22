@@ -12,8 +12,9 @@
   0.1.12 moves as before.
 - `Robot.make_room_for_the_gripper()` moves an arm that stands still off a side, when the gripper move of the last
   report takes a part past its floor. The tips of a 2F-85 go 13 mm down as they close, so a close over the desk can put
-  them into it with the arm still. The hand moves along the normal of the side, only as far as the gripper needs, and
-  keeps its rotation. The call commands no move while one is in flight or with no report in force. An arm of a caller
+  them into it with the arm still. The hand takes the shortest move that makes room at every side, and
+  keeps its rotation. The call commands no move while one is in flight, with no report in force, or when no move makes
+  room at every side. An arm of a caller
   that does not call it does not move.
 
 ### Fixed
