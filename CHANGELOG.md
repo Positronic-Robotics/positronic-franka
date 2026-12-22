@@ -17,6 +17,10 @@
 
   `State.guard.pressed_ticks` and `peak_press` count the presses of the position loop too, only with this cap.
 
+### Changed
+- `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
+  `position_press_cap` that each arm shares.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with

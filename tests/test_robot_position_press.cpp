@@ -46,7 +46,7 @@ constexpr double TOUCH_SPEED = 0.02;
 constexpr double DYNAMICS_FACTOR = 0.2;
 // The least of the libfranka collision thresholds on a force that a rig sets, N.
 constexpr double COLLISION_LIMIT = 20.0;
-// The height of the pad over the side at HAND_DOWN, m: over PRESS_ZONE.
+// The height of the pad over the side at HAND_DOWN, m: over the zone of the limit.
 constexpr double START_HEIGHT = 0.035;
 
 Vector7d hand_down() { return Eigen::Map<const Vector7d>(HAND_DOWN.data()); }
@@ -128,7 +128,7 @@ class Rig {
       link().tick(1);
       most = std::max(most, link().desk_force());
       const double height = reference_height();
-      fastest_down_ = std::max(fastest_down_, height < positronic_franka::PRESS_ZONE - 0.003
+      fastest_down_ = std::max(fastest_down_, height < positronic_franka::PRESS_PARAMS.zone - 0.003
                                                   ? (last_height_ - height) / 1e-3 : 0.0);
       last_height_ = height;
       lowest_ = std::min(lowest_, height);
@@ -136,7 +136,7 @@ class Rig {
     return most;
   }
   double reference_height() { return pad_height(bounds_, Eigen::Map<const Vector7d>(link().state().q_d.data())); }
-  // The fastest that the reference took the pad down more than 3 mm inside PRESS_ZONE, m/s.
+  // The fastest that the reference took the pad down more than 3 mm inside the zone of the limit, m/s.
   double fastest_down() const { return fastest_down_; }
   // The lowest that the reference took the pad, m over the side.
   double lowest() const { return lowest_; }
@@ -230,7 +230,7 @@ void with_no_force_reading_the_pads_do_not_push() {
     rig.robot().set_target_joints(pad_at(-0.02));
     rig.run(6.0);
     const double height = rig.reference_height();
-    check(std::abs(height - positronic_franka::PRESS_NEEDS_READING_BELOW) < 0.001,
+    check(std::abs(height - positronic_franka::PRESS_PARAMS.needs_reading_below) < 0.001,
           "with no reading the pad stops " + std::to_string(height) + " m over the side");
   }
 }
@@ -307,7 +307,7 @@ void with_no_reading_targets_in_motion_do_not_push() {
     rig.run(0.04);
   }
   std::cout << "  with no reading the pads go to " << rig.lowest() << " m over the side\n";
-  check(rig.lowest() > positronic_franka::PRESS_NEEDS_READING_BELOW - 0.001,
+  check(rig.lowest() > positronic_franka::PRESS_PARAMS.needs_reading_below - 0.001,
         "with no reading the pads go to " + std::to_string(rig.lowest()) + " m over the side");
 }
 

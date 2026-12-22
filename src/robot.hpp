@@ -490,7 +490,7 @@ private:
          stopping = false,
          guard = LoopGuard{},
          plan_check = PlanCheck{},
-         press_limit = PressLimit(mode.k_theta),
+         press_limit = PlanPressLimit(mode.k_theta),
          slowed_by = std::optional<std::string_view>{},
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
                                                        franka::Duration period) mutable -> franka::JointPositions {
@@ -1113,14 +1113,11 @@ private:
   // One tick of the press limit of the position loop: the pace for the plan to `target`. A target that yields takes the
   // place of `target`, and the move `goal` ends BOUNDED there. When the planner refuses it, the arm brakes to rest.
   // Reads the rows of record_deepest_.
-  double limit_the_press_(LoopGuard& guard, const franka::RobotState& st, PressLimit& press_limit,
+  double limit_the_press_(LoopGuard& guard, const franka::RobotState& st, PlanPressLimit& press_limit,
                           TrajectoryGenerator& traj, PlanCheck& plan_check, std::uint64_t goal, Vector7d& target) {
-    const auto jacobian = [&](const Vector7d& q) {
-      return flange_point_jacobian_at_(st, q, Eigen::Vector3d::Zero());
-    };
     const PressTick tick =
         press_limit.tick(*guard.depth, guard.rows.planes, Eigen::Map<const Vector7d>(st.q.data()), st.O_F_ext_hat_K,
-                         *guard.position_press_cap, traj, guard.scratch, jacobian);
+                         *guard.position_press_cap, traj, guard.scratch);
     {
       std::lock_guard<std::mutex> lk(guard_mutex_);
       if (guards_version_.load() == guard.version) {

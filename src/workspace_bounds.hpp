@@ -149,10 +149,11 @@ struct GuardReport {
   // counts only past the pad allowance of its side, in both control loops. A side that no part passed has no entry.
   std::map<std::string, double> deepest;
   // Per side: how many ticks the press cap held the reference back from a pad past that side, or, in the position loop,
-  // slowed a pad in PRESS_ZONE of that side.
+  // slowed a pad lower than PRESS_PARAMS.zone over that side.
   std::map<std::string, std::uint64_t> pressed_ticks;
-  // Per side: the most force with which the loop pressed a pad past that side, or, in the position loop, in PRESS_ZONE
-  // of that side, N, as the spring of the law or the joint stiffness gives it. A side with no press has no entry.
+  // Per side: the most force with which the loop pressed a pad past that side, or, in the position loop, a pad
+  // lower than PRESS_PARAMS.zone over it, N, as the spring of the law or the joint stiffness gives it. A side with no
+  // press has no entry.
   std::map<std::string, double> peak_press;
 };
 
