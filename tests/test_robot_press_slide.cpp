@@ -60,6 +60,11 @@ Eigen::Vector3d pad_at(const Vector7d& q, const Eigen::Vector3d& pad = PAD) {
   return Eigen::Isometry3d(Eigen::Map<const Eigen::Matrix4d>(flange.pose.data())) * pad;
 }
 
+Eigen::Matrix3d flange_turn(const Vector7d& q) {
+  const auto flange = franka::fake::fr3_flange(joints(q));
+  return Eigen::Map<const Eigen::Matrix4d>(flange.pose.data()).block<3, 3>(0, 0);
+}
+
 // `from` with the hand moved by `offset`, m, and not turned.
 Vector7d hand_moved_by(const Vector7d& from, const Eigen::Vector3d& offset) {
   const auto start = franka::fake::fr3_flange(joints(from));
@@ -90,6 +95,8 @@ Side side_at(const std::string& name, const Eigen::Vector3d& normal, const Vecto
   return {name, SideKind::kSurface, normal, past - normal.dot(pad_at(q)), 0.03, -0.005};
 }
 
+// Wider than the arm, so that the finger meets a wall first, m.
+constexpr double WIDE = 0.10, FINGER_TRAVEL = 0.05;
 constexpr double BAR_RADIUS = 0.001, BAR_CLEARANCE = 0.004;
 
 struct Setup {
@@ -105,6 +112,9 @@ struct Setup {
   bool clip_self_collision = false;
   // A thin bar that the base holds: the self-collision clip keeps the pads BAR_CLEARANCE away from it.
   std::optional<shared_kinematics::Capsule> bar;
+  // The opening that the caller reports in each tick, of a finger that is WIDE to +y of the pads when closed, and
+  // FINGER_TRAVEL more when open.
+  std::optional<double> opening;
 };
 
 // The robot with a soft arm at rest over real surfaces at its sides, its control loop ticking by hand.
@@ -133,6 +143,14 @@ class Bench {
       model.self.pairs.push_back({"bar-pad", {bar}, {bar + 1}, shared_kinematics::ParallelTest::kAngle, false,
                                   BAR_CLEARANCE});
     }
+    if (setup.opening) {
+      shared_kinematics::Body finger{{"finger", flange, {0, 0, 0.06}, {0, 0, 0.08}, WIDE + FINGER_TRAVEL + 0.01},
+                                     shared_kinematics::Role::kRigid};
+      const Eigen::Vector3d out = flange_turn(setup.start).transpose() * Eigen::Vector3d::UnitY();
+      finger.hull = (Eigen::Vector3d(0.0, 0.0, 0.07) + WIDE * out).transpose();
+      finger.hull_offsets = {{0.0, Eigen::Vector3d::Zero()}, {1.0, FINGER_TRAVEL * out}};
+      model.bodies.push_back(finger);
+    }
     const WorkspaceBounds bounds(setup.sides, Eigen::Matrix4d::Identity(), TOUCH_SPEED, setup.cap);
     robot_.emplace("fake", franka::RealtimeConfig::kIgnore, 1.0, setup.gains, 60.0, bounds, setup.clip_self_collision,
                    model);
@@ -157,6 +175,7 @@ class Bench {
   void run(int ticks) {
     const NotCounted caller;
     for (int i = 0; i < ticks; ++i) {
+      report_opening();
       link().tick(1);
       const Vector7d ref = robot_->state().q_d;
       fastest_joint = std::max(fastest_joint, (ref - last_ref_).cwiseAbs().maxCoeff() / MM);
@@ -172,6 +191,7 @@ class Bench {
   void aim(const Eigen::Vector3d& offset, int ticks) {
     {
       const NotCounted caller;
+      report_opening();
       robot_->set_target_joints(hand_moved_by(setup_.start, offset));
     }
     run(ticks);
@@ -187,6 +207,10 @@ class Bench {
   double fastest_joint = 0.0, fastest_tool = 0.0, deepest = 0.0, past_range = 0.0;
 
  private:
+  void report_opening() {
+    if (setup_.opening) robot_->set_gripper_opening(*setup_.opening, *setup_.opening);
+  }
+
   Setup setup_;
   SoftArm arm_;
   std::optional<Robot> robot_;
@@ -258,10 +282,8 @@ void two_pads_past_the_desk_slide_with_the_press_cap_on_both_together() {
 void in_a_corner_the_pad_slides_with_the_press_cap_at_each_side() {
   Setup setup;
   setup.gains = SoftwareImpedance{};
-  const auto flange = franka::fake::fr3_flange(joints(hand_down()));
-  const Eigen::Matrix3d R = Eigen::Map<const Eigen::Matrix4d>(flange.pose.data()).block<3, 3>(0, 0);
   // Before the gripper body, so that the pad meets the wall first.
-  const Eigen::Vector3d pad = PAD + R.transpose() * Eigen::Vector3d(0.06, 0.0, 0.0);
+  const Eigen::Vector3d pad = PAD + flange_turn(hand_down()).transpose() * Eigen::Vector3d(0.06, 0.0, 0.0);
   setup.pads = {pad};
   const Eigen::Vector3d back = -Eigen::Vector3d::UnitX();
   setup.sides.push_back({"front", SideKind::kSurface, back, 0.02 - back.dot(pad_at(hand_down(), pad)), 0.03, -0.005});
@@ -319,6 +341,21 @@ void a_press_beside_a_wall_keeps_the_gripper_off_the_wall() {
   bench.aim({0.0, 0.0, -0.064}, 5000);
   check(bench.robot().state().guard.pressed_ticks.at("desk") > 1000, "the cap does not act");
   check(bench.deepest <= 0.0, "the reference passes a floor by " + std::to_string(bench.deepest / MM) + " mm");
+}
+
+void a_slide_toward_a_wall_goes_as_far_as_the_reported_opening_lets_it() {
+  constexpr double WALL = 0.25;
+  for (const double opening : {0.0, 1.0}) {
+    Setup setup;
+    setup.opening = opening;
+    setup.sides.push_back(side_at("left", -Eigen::Vector3d::UnitY(), hand_down(), WALL));
+    Bench bench(setup);
+    const Slide slide = press_and_slide(bench, INTO_THE_DESK, 2.0 * ASIDE);
+    // Each side keeps a rigid part 5 mm away.
+    const double room = (WALL - 0.005 - WIDE - opening * FINGER_TRAVEL) / MM;
+    check(std::abs(slide.moved - room) < 2.0, "at opening " + std::to_string(opening) + ", " + text(slide));
+    check(slide.most < 1.05 * CAP, text(slide));
+  }
 }
 
 // A bar that the base holds, `at` from the point of the desk under the pad, along `axis`.
@@ -471,6 +508,8 @@ int main() {
       {"a_stretched_arm_slides_inside_the_joint_speed_caps_and_the_box",
        a_stretched_arm_slides_inside_the_joint_speed_caps_and_the_box},
       {"a_press_beside_a_wall_keeps_the_gripper_off_the_wall", a_press_beside_a_wall_keeps_the_gripper_off_the_wall},
+      {"a_slide_toward_a_wall_goes_as_far_as_the_reported_opening_lets_it",
+       a_slide_toward_a_wall_goes_as_far_as_the_reported_opening_lets_it},
       {"the_step_of_the_press_cap_keeps_the_self_collision_clearance",
        the_step_of_the_press_cap_keeps_the_self_collision_clearance},
       {"after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance",

@@ -27,6 +27,8 @@ namespace positronic_franka {
 constexpr double PLAN_CHECK_SPACING_S = 0.01;
 constexpr int PLAN_CHECK_SAMPLES = 16;
 constexpr int PLAN_CHECK_BRAKES = 4;
+// The measured opening of a gripper that stands still moves by less than this.
+constexpr double OPENING_TOLERANCE = 0.02;
 
 // Where the plan check finds a bounded part past its floor at a side, or two links closer than the clearance.
 struct PlanPass {
@@ -43,9 +45,12 @@ struct PlanPass {
 // guard takes no heap memory.
 class PlanCheck {
  public:
-  // Starts the check of the plan that `traj` plays now, from where it is, and checks its first points and brakes.
-  std::optional<PlanPass> start(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
+  // Starts the check of the plan that `traj` plays now, from where it is, and checks its first points and brakes, with
+  // the gripper at `opening` all the while.
+  std::optional<PlanPass> start(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj,
+                                const shared_kinematics::Opening& opening = {}) {
     plan_ = traj.plan_number();
+    opening_ = opening;
     next_point_ = traj.elapsed();
     next_brake_ = traj.elapsed();
     distances_at_(guard, traj.position_at(next_point_), start_);
@@ -63,6 +68,13 @@ class PlanCheck {
   bool pending(const TrajectoryGenerator& traj) const {
     return plan_ != 0 && traj.plan_number() == plan_ &&
            (next_point_ < traj.duration() || next_brake_ < traj.duration());
+  }
+
+  // Whether the check reads each opening of `opening`, up to OPENING_TOLERANCE.
+  bool covers(const shared_kinematics::Opening& opening) const {
+    const auto [low, high] = std::minmax(opening_.start, opening_.end);
+    const auto [least, most] = std::minmax(opening.start, opening.end);
+    return least >= low - OPENING_TOLERANCE && most <= high + OPENING_TOLERANCE;
   }
 
   // Checks the next point of the plan, and the path of a brake from the next point whose brake is not checked. A brake
@@ -115,7 +127,7 @@ class PlanCheck {
     out.planned = traj.for_each_brake_pose(t, PLAN_CHECK_SPACING_S, [&](const std::array<double, 7>& pose) {
       const Vector7d q = Eigen::Map<const Vector7d>(pose.data());
       if (read && rate.dot((q - *read).cwiseAbs()) < margin) return true;
-      guard.check_values(q, scratch_, values_);
+      guard.check_values(q, scratch_, values_, {}, opening_);
       out.side = floor_passed_(values_);
       if (out.side) return false;
       read = q;
@@ -128,7 +140,7 @@ class PlanCheck {
   std::optional<PlanPass> check_next_point_(const shared_kinematics::Guard& guard, const TrajectoryGenerator& traj) {
     next_point_ = std::min(next_point_ + PLAN_CHECK_SPACING_S, traj.duration());
     const std::array<double, 7> point = traj.position_at(next_point_);
-    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_);
+    guard.check_values(Eigen::Map<const Vector7d>(point.data()), scratch_, values_, {}, opening_);
     if (std::optional<std::string_view> side = floor_passed_(values_)) return PlanPass{*side, false};
     return std::nullopt;
   }
@@ -183,10 +195,11 @@ class PlanCheck {
 
   void distances_at_(const shared_kinematics::Guard& guard, const std::array<double, 7>& q,
                      shared_kinematics::Distances& out) {
-    guard.distances(Eigen::Map<const Vector7d>(q.data()), scratch_, out);
+    guard.distances(Eigen::Map<const Vector7d>(q.data()), scratch_, out, {}, opening_);
   }
 
   std::uint64_t plan_ = 0;
+  shared_kinematics::Opening opening_;
   double next_point_ = 0.0;
   double next_brake_ = 0.0;
   shared_kinematics::Distances start_;
@@ -303,9 +316,10 @@ inline std::optional<std::string_view> side_of(const shared_kinematics::Guard& b
 // The velocity scale for the next tick of `traj` near the sides of `box`, in steps of a factor 2 so that the plan
 // changes only on a step. It steps down, to LEAST_VELOCITY_SCALE at the least, when a bounded part moves toward a side
 // faster than the approach gain times its distance to the floor, and steps up when four times the scale keeps every
-// part within that speed. It works in `scratch`.
+// part within that speed, with the gripper at `opening`. It works in `scratch`.
 inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, const TrajectoryGenerator& traj, double dt,
-                                       shared_kinematics::Guard::Scratch& scratch) {
+                                       shared_kinematics::Guard::Scratch& scratch,
+                                       const shared_kinematics::Opening& opening = {}) {
   const double scale = traj.velocity_scale();
   if (!traj.active()) return {scale, std::nullopt};
   const Vector7d q = Eigen::Map<const Vector7d>(traj.position().data());
@@ -315,7 +329,7 @@ inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, cons
   for (int j = 0; j < 7; ++j) share = std::max(share, std::abs(v[j]) / traj.velocity_limit()[j]);
   if (!(share > 0.0)) return {scale, std::nullopt};
   const Vector7d tick_step = v * dt;
-  const shared_kinematics::ScaleBound now = box.speed_scale(q, tick_step, dt, scratch);
+  const shared_kinematics::ScaleBound now = box.speed_scale(q, tick_step, dt, scratch, {}, opening);
   if (now.s < 1.0) {
     double step = scale;
     while (step > LEAST_VELOCITY_SCALE && step > share * now.s) step /= 2.0;
@@ -325,7 +339,7 @@ inline VelocityStep velocity_step_near(const shared_kinematics::Guard& box, cons
   if (scale < 1.0) {
     const double up = std::min(1.0, 2.0 * scale);
     const Vector7d up_step = v * (2.0 * up / share) * dt;
-    if (!(box.speed_scale(q, up_step, dt, scratch).s < 1.0)) return {up, std::nullopt};
+    if (!(box.speed_scale(q, up_step, dt, scratch, {}, opening).s < 1.0)) return {up, std::nullopt};
   }
   return {scale, std::nullopt};
 }

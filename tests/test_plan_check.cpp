@@ -316,6 +316,18 @@ void the_check_of_a_move_into_the_arm_ends_it_before_the_clearance() {
   check(line.within_checked(halfway) == halfway, "a checked point is moved");
 }
 
+// A check of a gripper that opens from 0.4 to 1 reads each opening of that move, and none past it.
+void a_check_covers_the_openings_of_its_gripper_move_only() {
+  TrajectoryGenerator traj = from_rest(true);
+  check(traj.set_target(leaning_forward()), "the plan is refused");
+  positronic_franka::PlanCheck plan_check;
+  plan_check.start(box_guard(a_front_wall(1.0)), traj, {0.4, 1.0});
+  for (const sk::Opening& inside : {sk::Opening(0.4, 1.0), sk::Opening(1.0, 0.7), sk::Opening(0.39)})
+    check(plan_check.covers(inside), "the check does not cover " + std::to_string(inside.start));
+  for (const sk::Opening& past : {sk::Opening(1.0, 0.0), sk::Opening(0.3), sk::Opening()})
+    check(!plan_check.covers(past), "the check covers " + std::to_string(past.start));
+}
+
 void the_check_of_a_clear_move_reaches_its_target() {
   const sk::Guard& self = positronic_franka::fr3_self_guard();
   positronic_franka::LineCheck line;
@@ -594,6 +606,7 @@ int main() {
       {"a_refused_brake_before_a_side_raises", a_refused_brake_before_a_side_raises},
       {"the_check_of_a_move_into_the_arm_ends_it_before_the_clearance",
        the_check_of_a_move_into_the_arm_ends_it_before_the_clearance},
+      {"a_check_covers_the_openings_of_its_gripper_move_only", a_check_covers_the_openings_of_its_gripper_move_only},
       {"the_check_of_a_clear_move_reaches_its_target", the_check_of_a_clear_move_reaches_its_target},
       {"a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear",
        a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear},
