@@ -1,0 +1,333 @@
+// Checks how hard the position loop of Robot in robot.hpp presses a pad on a desk, on the fake libfranka in
+// tests/fake_franka. The robot-control-link job of .github/workflows/tests.yaml builds it.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "control_thread_heap.hpp"
+#include "pads_below_the_gripper.hpp"
+#include "robot.hpp"
+
+namespace {
+
+using franka::fake::Desk;
+using positronic_franka::GoalStatus;
+using positronic_franka::InternalImpedance;
+using positronic_franka::Robot;
+using positronic_franka::SideKind;
+using positronic_franka::Vector7d;
+using positronic_franka::WorkspaceBounds;
+using std::chrono::milliseconds;
+
+struct Failure {
+  std::string what;
+};
+
+void check(bool ok, const std::string& what) {
+  if (!ok) throw Failure{what};
+}
+
+franka::fake::Link& link() { return franka::fake::link(); }
+
+constexpr double CAP = 10.0;
+constexpr double TOUCH_SPEED = 0.02;
+// The dynamics factor of a rig.
+constexpr double DYNAMICS_FACTOR = 0.2;
+// The least of the libfranka collision thresholds on a force that a rig sets, N.
+constexpr double COLLISION_LIMIT = 20.0;
+// The height of the pad over the side at HAND_DOWN, m: over PRESS_ZONE.
+constexpr double START_HEIGHT = 0.035;
+
+Vector7d hand_down() { return Eigen::Map<const Vector7d>(HAND_DOWN.data()); }
+
+// The height of the desk side in the base frame, m.
+double side_height() {
+  const WorkspaceBounds at_0({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.0, 0.03, -0.005}});
+  return pad_height(at_0, hand_down()) - START_HEIGHT;
+}
+
+WorkspaceBounds desk_bounds(std::optional<double> position_press_cap = CAP) {
+  return WorkspaceBounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -side_height(), 0.03, -0.005}},
+                         Eigen::Matrix4d::Identity(), TOUCH_SPEED, positronic_franka::DEFAULT_PRESS_CAP,
+                         position_press_cap);
+}
+
+// HAND_DOWN with the hand moved by `offset`, m, and not turned.
+Vector7d hand_moved_by(const Eigen::Vector3d& offset) {
+  Vector7d q = hand_down();
+  const auto flange = [](const Vector7d& at) {
+    std::array<double, 7> joints;
+    Eigen::Map<Vector7d>(joints.data()) = at;
+    return franka::fake::fr3_flange(joints);
+  };
+  const Eigen::Matrix4d start = Eigen::Map<const Eigen::Matrix4d>(flange(q).pose.data());
+  for (int i = 0; i < 20; ++i) {
+    const auto now = flange(q);
+    const Eigen::Map<const Eigen::Matrix4d> T(now.pose.data());
+    const Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(now.zero_jacobian.data());
+    Eigen::Matrix<double, 6, 1> step;
+    step.head<3>() = start.block<3, 1>(0, 3) + offset - T.block<3, 1>(0, 3);
+    const Eigen::AngleAxisd turn(Eigen::Matrix3d(start.block<3, 3>(0, 0) * T.block<3, 3>(0, 0).transpose()));
+    step.tail<3>() = turn.angle() * turn.axis();
+    q += J.transpose() * (J * J.transpose()).ldlt().solve(step);
+  }
+  return q;
+}
+
+// The hand moved so that the pad is `height` m over the side, and `aside` m to the side.
+Vector7d pad_at(double height, double aside = 0.0) {
+  return hand_moved_by({0.0, aside, height - START_HEIGHT});
+}
+
+// A desk whose top is `over_the_side` m over the desk side.
+Desk desk_at(double over_the_side, double stiffness = 1e5) {
+  Desk desk;
+  desk.height = side_height() + over_the_side;
+  desk.stiffness = stiffness;
+  desk.reading_delay = 26;
+  return desk;
+}
+
+// The robot with the hand down over `desk`, its control loop ticking by hand.
+class Rig {
+ public:
+  explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds()) : bounds_(bounds) {
+    link().reset();
+    link().use_kinematics(franka::fake::Kinematics::kFr3);
+    link().place(HAND_DOWN);
+    link().put_desk(desk);
+    robot_.emplace("fake", franka::RealtimeConfig::kIgnore, DYNAMICS_FACTOR, InternalImpedance{}, 60.0, bounds, false,
+                   fr3_with_pads_below_the_gripper());
+    robot_->set_target_joints(hand_down());
+    for (int i = 0; i < 600 && robot_->goal().status != GoalStatus::REACHED; ++i)
+      std::this_thread::sleep_for(milliseconds(5));
+    check(robot_->goal().status == GoalStatus::REACHED, "the hold at the start is not reached");
+    link().tick_by_hand();
+  }
+  ~Rig() {
+    link().tick_freely();
+    robot_->stop();
+  }
+  Robot& robot() { return *robot_; }
+
+  // Lets the loop tick for `seconds`, and returns the most force on the desk in that time, N.
+  double run(double seconds) {
+    double most = 0.0;
+    for (int i = 0; i < static_cast<int>(seconds * 1e3); ++i) {
+      link().tick(1);
+      most = std::max(most, link().desk_force());
+      const double height = reference_height();
+      fastest_down_ = std::max(fastest_down_, height < positronic_franka::PRESS_ZONE - 0.003
+                                                  ? (last_height_ - height) / 1e-3 : 0.0);
+      last_height_ = height;
+    }
+    return most;
+  }
+  double reference_height() { return pad_height(bounds_, Eigen::Map<const Vector7d>(link().state().q_d.data())); }
+  // The fastest that the reference took the pad down more than 3 mm inside PRESS_ZONE, m/s.
+  double fastest_down() const { return fastest_down_; }
+
+ private:
+  WorkspaceBounds bounds_;
+  std::optional<Robot> robot_;
+  double fastest_down_ = 0.0;
+  double last_height_ = 1.0;
+};
+
+std::string newtons(double force) { return std::to_string(force) + " N"; }
+
+// The pads go down on a desk at `over_the_side` until the press limit stops them. The touch stays under the collision
+// limit, and the arm then rests with a press under the cap.
+void check_a_press(const std::string& name, const Desk& desk) {
+  Rig rig(desk);
+  rig.robot().set_target_joints(pad_at(-0.02));
+  const double most = rig.run(5.0);
+  check(rig.robot().goal().status == GoalStatus::BOUNDED, name + ": the move does not end BOUNDED");
+  check(rig.run(1.0) < CAP, name + ": the arm rests over the cap");
+  // The target again: the touch on a stiff desk bounces, and the arm can rest with less than it may.
+  rig.robot().set_target_joints(pad_at(-0.02));
+  const double again = rig.run(2.0);
+  const double rest = rig.run(0.5);
+  std::cout << "  " << name << ": the touch peaks at " << newtons(most) << ", the target again at " << newtons(again)
+            << ", the rest is " << newtons(rest) << "\n";
+  check(std::max(most, again) < 0.8 * COLLISION_LIMIT, name + ": the press peaks at " + newtons(std::max(most, again)));
+  check(rest < CAP && rest > 0.45 * CAP, name + ": the arm rests with " + newtons(rest));
+  check(rig.fastest_down() < 1.05 * TOUCH_SPEED, name + ": the pads go down at " + std::to_string(rig.fastest_down()));
+  const auto guard = rig.robot().state().guard;
+  check(guard.pressed_ticks.count("desk") == 1 && guard.bindings.count("desk") == 1, name + ": no report of the press");
+  check(guard.peak_press.at("desk") > 0.8 * rest, name + ": the peak press is less than the press");
+}
+
+void the_position_loop_presses_with_at_most_the_cap() {
+  for (const double stiffness : {5e3, 1e5}) {
+    const std::string desk = std::to_string(static_cast<int>(stiffness / 1e3)) + " N/mm desk";
+    check_a_press(desk + " at its side", desk_at(0.0, stiffness));
+    check_a_press(desk + " 4.5 mm over its side", desk_at(0.0045, stiffness));
+    check_a_press(desk + " 15.7 mm over its side", desk_at(0.0157, stiffness));
+    check_a_press(desk + " 8 mm under its side", desk_at(-0.008, stiffness));
+    for (const double offset : {-3.0, 3.0}) {
+      Desk off = desk_at(0.0, stiffness);
+      off.reading_offset = offset;
+      check_a_press(desk + ", reading off by " + newtons(offset), off);
+    }
+  }
+}
+
+// With no desk in the way the pads go to their target past the side, and the move ends REACHED.
+void in_free_air_the_pads_reach_a_target_past_the_side() {
+  Rig rig(desk_at(-1.0));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(6.0);
+  check(rig.robot().goal().status == GoalStatus::REACHED, "the target is not reached");
+  check(std::abs(rig.reference_height() + 0.02) < 1e-4, "the pad is not at its target");
+  check(rig.fastest_down() < 1.05 * TOUCH_SPEED, "the pads go down at " + std::to_string(rig.fastest_down()) + " m/s");
+}
+
+// With no position press cap, each pad stops at the side.
+void with_no_position_press_cap_the_pads_stop_at_the_side() {
+  Rig rig(desk_at(-1.0), desk_bounds(std::nullopt));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(6.0);
+  check(rig.reference_height() > -0.0015, "the pad goes past the side");
+  check(rig.robot().state().guard.pressed_ticks.empty(), "a press counts with no press limit");
+}
+
+// With no force reading the pads stop where the IK stops them with no press limit.
+void with_no_force_reading_the_pads_do_not_push() {
+  for (const Desk::Reading reading : {Desk::Reading::kAllZero, Desk::Reading::kNan}) {
+    Desk desk = desk_at(-1.0);
+    desk.reading = reading;
+    Rig rig(desk);
+    rig.robot().set_target_joints(pad_at(-0.02));
+    rig.run(6.0);
+    const double height = rig.reference_height();
+    check(std::abs(height - positronic_franka::PRESS_NEEDS_READING_BELOW) < 0.001,
+          "with no reading the pad stops " + std::to_string(height) + " m over the side");
+  }
+}
+
+// A reading that fails during the way down stops the pads there, and they go on when it is back.
+void a_reading_that_fails_on_the_way_down_stops_the_pads() {
+  Desk desk = desk_at(-1.0);
+  Rig rig(desk);
+  rig.robot().set_target_joints(pad_at(-0.02));
+  while (rig.reference_height() > 0.0) rig.run(0.001);
+  desk.reading = Desk::Reading::kAllZero;
+  link().put_desk(desk);
+  rig.run(2.0);
+  const double height = rig.reference_height();
+  check(height > -0.001, "the pad goes on to " + std::to_string(height) + " m with no reading");
+  desk.reading = Desk::Reading::kForce;
+  link().put_desk(desk);
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(4.0);
+  check(rig.reference_height() < -0.019, "the pad does not go on with a reading");
+}
+
+// Fingers that close against the desk grow down by `growth` m in `seconds`. The arm gives way.
+void check_fingers_that_close(double growth, double seconds, double over_the_side) {
+  for (const double stiffness : {5e3, 1e5}) {
+    Desk desk = desk_at(over_the_side, stiffness);
+    Rig rig(desk);
+    rig.robot().set_target_joints(pad_at(-0.02));
+    rig.run(4.0);
+    const double from = desk.height;
+    double most = 0.0;
+    for (int i = 1; i <= static_cast<int>(seconds * 1e3); ++i) {
+      const double s = i / (seconds * 1e3);
+      desk.height = from + growth * (s - std::sin(2 * M_PI * s) / (2 * M_PI));
+      link().put_desk(desk);
+      most = std::max(most, rig.run(0.001));
+    }
+    most = std::max(most, rig.run(1.0));
+    const double rest = rig.run(0.5);
+    std::cout << "  fingers grow " << 1e3 * growth << " mm on a " << stiffness / 1e3 << " N/mm desk " << 1e3 * over_the_side
+              << " mm over its side: peak " << newtons(most) << ", rest " << newtons(rest) << "\n";
+    check(most < COLLISION_LIMIT, "the closing fingers press with " + newtons(most));
+    check(rest < CAP, "after the fingers closed the arm presses with " + newtons(rest));
+  }
+}
+
+void the_arm_gives_way_to_fingers_that_close_against_the_desk() {
+  check_fingers_that_close(0.0029, 0.35, 0.0);
+  check_fingers_that_close(0.0134, 0.65, 0.0);
+  check_fingers_that_close(0.0112, 0.65, 0.0045);
+}
+
+// A stream of targets below the desk, as from a teleop hand held low, slides the pad along the desk.
+void a_low_hand_slides_along_the_desk() {
+  Rig rig(desk_at(0.0));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(4.0);
+  double most = 0.0;
+  for (int i = 1; i <= 100; ++i) {
+    rig.robot().set_target_joints(pad_at(-0.02, 0.001 * i));
+    most = std::max(most, rig.run(0.03));
+  }
+  const auto T = link().state().O_T_EE;
+  std::cout << "  the pad slides " << T[13] << " m, with at most " << newtons(most) << "\n";
+  check(T[13] > 0.08, "the pad slides only " + std::to_string(T[13]) + " m of 0.1 m");
+  check(most < 1.2 * CAP, "the slide presses with " + newtons(most));
+}
+
+// A target up takes the pad off the desk at once.
+void a_target_up_leaves_the_desk() {
+  Rig rig(desk_at(0.0));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(4.0);
+  rig.robot().set_target_joints(pad_at(0.035));
+  rig.run(0.2);
+  check(link().desk_force() == 0.0, "after 0.2 s the pad still presses with " + newtons(link().desk_force()));
+  rig.run(3.0);
+  check(rig.robot().goal().status == GoalStatus::REACHED, "the target up is not reached");
+}
+
+// A tick of the press limit takes no heap memory.
+void a_press_allocates_nothing() {
+  Rig rig(desk_at(0.0));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  NotCounted this_thread;
+  const auto before = heap_allocations.load();
+  for (int i = 0; i < 40; ++i) link().tick(100);
+  check(rig.robot().goal().status == GoalStatus::BOUNDED, "the press does not end the move");
+  check(heap_allocations.load() == before,
+        "the press takes " + std::to_string(heap_allocations.load() - before) + " heap blocks");
+}
+
+}  // namespace
+
+int main() {
+  const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"the_position_loop_presses_with_at_most_the_cap", the_position_loop_presses_with_at_most_the_cap},
+      {"in_free_air_the_pads_reach_a_target_past_the_side", in_free_air_the_pads_reach_a_target_past_the_side},
+      {"with_no_position_press_cap_the_pads_stop_at_the_side", with_no_position_press_cap_the_pads_stop_at_the_side},
+      {"with_no_force_reading_the_pads_do_not_push", with_no_force_reading_the_pads_do_not_push},
+      {"a_reading_that_fails_on_the_way_down_stops_the_pads", a_reading_that_fails_on_the_way_down_stops_the_pads},
+      {"the_arm_gives_way_to_fingers_that_close_against_the_desk",
+       the_arm_gives_way_to_fingers_that_close_against_the_desk},
+      {"a_low_hand_slides_along_the_desk", a_low_hand_slides_along_the_desk},
+      {"a_target_up_leaves_the_desk", a_target_up_leaves_the_desk},
+      {"a_press_allocates_nothing", a_press_allocates_nothing},
+  };
+  int failed = 0;
+  for (const auto& [name, test] : tests) {
+    try {
+      test();
+      std::cout << "PASS " << name << "\n";
+    } catch (const Failure& f) {
+      std::cout << "FAIL " << name << ": " << f.what << "\n";
+      ++failed;
+    }
+  }
+  return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

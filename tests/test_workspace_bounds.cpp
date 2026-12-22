@@ -85,7 +85,9 @@ void the_hash_changes_with_every_name_kind_and_number() {
   }
   hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.02).hash());
   hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, 8.0).hash());
-  check(hashes.size() == changes.size() + 3, "a change keeps the hash");
+  hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, 10.0, 10.0).hash());
+  hashes.insert(WorkspaceBounds(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, 10.0, 8.0).hash());
+  check(hashes.size() == changes.size() + 5, "a change keeps the hash");
 }
 
 void the_touch_speed_of_a_box_is_that_of_the_core_unless_given() {
@@ -129,9 +131,12 @@ void a_bad_box_is_refused() {
   for (const double speed : {0.0, -0.01, nan, inf})
     check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), speed); }),
           "a touch speed of " + std::to_string(speed) + " is taken");
-  for (const double cap : {0.0, -1.0, nan, inf})
+  for (const double cap : {0.0, -1.0, nan, inf}) {
     check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, cap); }),
           "a press cap of " + std::to_string(cap) + " is taken");
+    check(refused([&] { WorkspaceBounds box(desk_and_front(), Eigen::Matrix4d::Identity(), 0.05, 10.0, cap); }),
+          "a position press cap of " + std::to_string(cap) + " is taken");
+  }
 }
 
 void a_turned_and_moved_base_pose_is_taken() {
@@ -207,8 +212,8 @@ void bounds_go_to_every_guard_and_only_the_ik_and_the_clip_keep_the_self_pairs()
         "the clip does not check the self pairs and the box");
 }
 
-// The position loop is stiff, so each pad stops at a side there. The torque loop lets a pad past a side by its pad
-// allowance. A pad margin stays in both, and every guard takes the touch speed of the box.
+// With no position press cap, each pad stops at a side in the position loop. The torque loop lets a pad past a side by
+// its pad allowance. A pad margin stays in both, and every guard takes the touch speed of the box.
 void the_position_loop_guards_stop_each_pad_at_a_side_and_the_torque_loop_guards_keep_its_depth() {
   std::vector<Side> sides = desk_and_front();
   sides[1].pad_allowance = -0.002;

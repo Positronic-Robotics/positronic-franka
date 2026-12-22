@@ -2,11 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+- `WorkspaceBounds.position_press_cap`, N: the most force with which the position loop (`InternalImpedance`) presses a
+  pad toward a side with a pad allowance. With it, the position loop lets a pad past the side by the pad allowance, as
+  the torque loop does. With `None`, the default, each pad stops at each side there as before, and the hash of the box
+  does not change. The limit acts from 25 mm over the side down, since a desk can stand above its saved side:
+  - A pad goes down at most at `touch_speed`, slower from half of the cap on, and stops at the cap. The limit takes the
+    larger of two forces: the joint stiffness times the distance of the arm from its reference, and the external wrench
+    of libfranka.
+  - At 90 % of the cap the target yields: it moves up along the normal of the side to a press of 80 %, and the move ends
+    `BOUNDED`. The arm still slides along the side, and gives way when the gripper closes against a desk.
+  - Lower than 10 mm over the side, a pad goes down only with a force reading. A wrench that is not finite, or all zero
+    as libfranka gives it near a singularity, stops it.
+
+  `State.guard.pressed_ticks` and `peak_press` count the presses of the position loop too, only with this cap.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with
-  the pads in their allowance past the desk, the move back in the position loop reported a pass that no part made. The
-  guard of the position loop does not change: it still stops a pad at each side.
+  the pads in their allowance past the desk, the move back in the position loop reported a pass that no part made. With
+  no `position_press_cap`, the guard of the position loop still stops a pad at each side.
 
 ## [0.12.22] - 2026-12-19
 

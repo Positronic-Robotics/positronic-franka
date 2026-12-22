@@ -75,8 +75,9 @@ inline std::optional<WorkspaceBounds> with_no_pad_depth(const std::optional<Work
   return WorkspaceBounds(std::move(sides), bounds->base_pose(), bounds->touch_speed(), bounds->press_cap());
 }
 
-// The guards of each control loop for one box. The position loop is stiff, so there a pad stops at each side. The
-// torque loop lets a pad past a side by the pad allowance of the side.
+// The guards of each control loop for one box. A loop lets a pad past a side by the pad allowance of the side when it
+// limits the press of the pad. The torque loop always does. The position loop does with a position press cap; with none
+// a pad stops at each side there.
 struct LoopGuards {
   ArmGuards position;
   ArmGuards torque;
@@ -84,7 +85,8 @@ struct LoopGuards {
 
 inline LoopGuards make_loop_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,
                                    bool clip_self_collision) {
-  return {make_arm_guards(model, with_no_pad_depth(bounds), clip_self_collision),
+  const bool limits_the_press = bounds && bounds->position_press_cap();
+  return {make_arm_guards(model, limits_the_press ? bounds : with_no_pad_depth(bounds), clip_self_collision),
           make_arm_guards(model, bounds, clip_self_collision)};
 }
 
