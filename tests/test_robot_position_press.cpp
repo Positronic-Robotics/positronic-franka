@@ -116,7 +116,8 @@ shared_kinematics::ArmModel fr3_with_a_finger() {
   shared_kinematics::Body& pads = model.bodies.back();
   pads.capsule.a = {0, 0, 0.155 - FINGER_LIFT};
   pads.capsule.radius = 0.001;
-  pads.hull = Eigen::RowVector3d(0.0, 0.0, 0.155);
+  pads.hull.resize(1, 3);
+  pads.hull << 0.0, 0.0, 0.155;
   pads.hull_offsets = {{0.0, Eigen::Vector3d::Zero()}, {1.0, {0.0, 0.0, -FINGER_LIFT}}};
   return model;
 }
