@@ -160,7 +160,7 @@ class GuardCounts {
     peak_press_.assign(keys_.size(), 0.0);
   }
 
-  // The next bindings are those of a new target.
+  // Starts a new target. Each key counts at most one binding of a target.
   void start_target() { holds_.start_command(); }
   void count_binding(std::string_view key) {
     if (key == SELF_COLLISION_KEY)

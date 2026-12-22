@@ -148,7 +148,10 @@ void the_report_counts_bindings_and_keeps_the_deepest_pass() {
   GuardCounts counts{WorkspaceBounds(sides)};
   check(counts.report().bindings.empty() && counts.report().slowed_ticks.empty() && counts.report().deepest.empty(),
         "a new report has an entry");
+  counts.start_target();
   counts.count_binding("desk");
+  counts.count_binding("desk");
+  counts.start_target();
   counts.count_binding("desk");
   counts.count_binding("self");
   counts.count_slowed("front");
@@ -163,7 +166,7 @@ void the_report_counts_bindings_and_keeps_the_deepest_pass() {
   counts.record_press("front", -1.0);
   const GuardReport report = counts.report();
   check(report.bindings.at("desk") == 2 && report.bindings.at("self") == 1 && report.bindings.size() == 2,
-        "the bindings are not counted per key");
+        "the bindings are not one per target and key");
   check(report.slowed_ticks.size() == 1 && report.slowed_ticks.at("front") == 1, "the slowed ticks are not counted");
   check(report.deepest.size() == 1 && report.deepest.at("desk") == 0.002,
         "the report keeps more than the deepest pass of each side");
