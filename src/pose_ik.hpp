@@ -259,10 +259,11 @@ inline Vector7d stop_before_self_collision(const Vector7d& from, const Vector7d&
 // Joints that put the tool as close as the bounds allow to `target_pose_wxyz` (tx, ty, tz, qw, qx, qy, qz).
 // Each joint stays within the FR3 limits and within `max_step` of q0; near a singularity the move q - q0 is damped.
 // The solve pushes the self pairs and the bounded parts of `guard` away from their floors. Then the move from q0, or
-// from its nearest point within the FR3 limits, stops at the clip of `guard`.
+// from its nearest point within the FR3 limits, stops at the clip of `guard`. The gripper is at `opening` all the while.
 template <typename Kinematics>
 Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vector7d>& target_pose_wxyz,
-                       const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard) {
+                       const Eigen::Ref<const Vector7d>& q0, double max_step, const sk::Guard& guard,
+                       const sk::Opening& opening = {}) {
   constexpr int kMaxIterations = 60;
   constexpr double kStepTolerance = 1e-9;  // rad
   // Keeps each Gauss-Newton step finite at an exact singularity; it vanishes at the fixed point.
@@ -319,7 +320,7 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
     double cost;
   };
   const auto pushes_at = [&](const Vector7d& q) {
-    const sk::Distances rows = guard.distances(q);
+    const sk::Distances rows = guard.distances(q, {}, opening);
     std::vector<Push> pushes;
     for (std::size_t k = 0; k < rows.pairs.size(); ++k) {
       const double push = self_pair_push_clearance(guard, k);
@@ -376,7 +377,7 @@ Vector7d solve_pose_ik(const Kinematics& kinematics, const Eigen::Ref<const Vect
   // Full steps can overshoot the push and cycle without settling; the backtracking descent then gives the answer.
   Descent answer = descend(false);
   if (!answer.settled) answer = descend(true);
-  return guard.clip(start, answer.q).q;
+  return guard.clip(start, answer.q, {}, opening).q;
 }
 
 // solve_pose_ik on the FR3 self pairs, with no box.
