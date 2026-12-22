@@ -20,8 +20,10 @@
   the torque loop does. With `None`, the default, each pad stops at each side there as before, and the hash of the box
   does not change. The limit acts from 25 mm over the side down, since a desk can stand above its saved side:
   - A pad goes down at most at `touch_speed`, slower from 45 % of the cap on, and stops at 90 %. This holds on the way
-    too: a plan that starts in motion can go lower than both of its ends. The limit takes the larger of two forces: the
-    joint stiffness times the distance of the arm from its reference, and the external wrench of libfranka.
+    too: a plan that starts in motion can go lower than both of its ends. A new target each 0.3 s can take the pad down
+    faster for a short time, at most at 5.9 cm/s in 240 simulated runs with a touch speed of 2 cm/s. The limit takes the
+    larger of two forces: the joint stiffness times the distance of the arm from its reference, and the external wrench
+    of libfranka.
   - At 85 % of the cap the target yields: it moves up along the normal of the side to a press of 80 %, and the move ends
     `BOUNDED`. The arm still slides along the side, and gives way when the gripper closes against a desk.
   - When the limit stops the arm on the way to a target that needs no such press, the arm lifts the pad by 1 mm and goes
