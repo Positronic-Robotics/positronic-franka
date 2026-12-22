@@ -26,6 +26,11 @@
 - The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
   margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
   before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
+- **Behaviour.** At the press cap of a side, the `SoftwareImpedance` torque loop takes only the part that presses a pad
+  past the cap out of the reference step. The part along the side goes on, so a pad slides along a desk with the press
+  at the cap. Before, the loop scaled the whole step, and the arm stopped. The cap, and the press at which it acts, do
+  not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
+  the spring, as it does under the press cap.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
