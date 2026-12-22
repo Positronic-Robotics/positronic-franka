@@ -90,6 +90,8 @@ Side side_at(const std::string& name, const Eigen::Vector3d& normal, const Vecto
   return {name, SideKind::kSurface, normal, past - normal.dot(pad_at(q)), 0.03, -0.005};
 }
 
+constexpr double BAR_RADIUS = 0.001, BAR_CLEARANCE = 0.004;
+
 struct Setup {
   Vector7d start = hand_down();
   // By default a desk 35 mm under the pad.
@@ -101,6 +103,8 @@ struct Setup {
   SoftwareImpedance gains = soft_gains();
   std::vector<Eigen::Vector3d> pads = {PAD};
   bool clip_self_collision = false;
+  // A thin bar that the base holds: the self-collision clip keeps the pads BAR_CLEARANCE away from it.
+  std::optional<shared_kinematics::Capsule> bar;
 };
 
 // The robot with a soft arm at rest over real surfaces at its sides, its control loop ticking by hand.
@@ -122,6 +126,13 @@ class Bench {
     for (std::size_t i = 0; i < setup.pads.size(); ++i)
       model.bodies.push_back({{"pad " + std::to_string(i), flange, setup.pads[i], setup.pads[i], 0.0},
                               shared_kinematics::Role::kPad});
+    if (setup.bar) {
+      const int bar = static_cast<int>(model.self.capsules.size());
+      model.self.capsules.push_back(*setup.bar);
+      model.self.capsules.push_back({"pad", flange, setup.pads[0], setup.pads[0], 0.0});
+      model.self.pairs.push_back({"bar-pad", {bar}, {bar + 1}, shared_kinematics::ParallelTest::kAngle, false,
+                                  BAR_CLEARANCE});
+    }
     const WorkspaceBounds bounds(setup.sides, Eigen::Matrix4d::Identity(), TOUCH_SPEED, setup.cap);
     robot_.emplace("fake", franka::RealtimeConfig::kIgnore, 1.0, setup.gains, 60.0, bounds, setup.clip_self_collision,
                    model);
@@ -298,6 +309,67 @@ void a_stretched_arm_slides_inside_the_joint_speed_caps_and_the_box() {
   }
 }
 
+// The part of the step that presses into the desk also moves the gripper back. Without it, the gripper goes toward the
+// wall in front of it.
+void a_press_beside_a_wall_keeps_the_gripper_off_the_wall() {
+  Setup setup;
+  setup.gains = SoftwareImpedance{};
+  setup.sides.push_back(side_at("front", -Eigen::Vector3d::UnitX(), hand_down(), 0.0462));
+  Bench bench(setup);
+  bench.aim({0.0, 0.0, -0.064}, 5000);
+  check(bench.robot().state().guard.pressed_ticks.at("desk") > 1000, "the cap does not act");
+  check(bench.deepest <= 0.0, "the reference passes a floor by " + std::to_string(bench.deepest / MM) + " mm");
+}
+
+// A bar that the base holds, `at` from the point of the desk under the pad, along `axis`.
+struct Bar {
+  Eigen::Vector3d at, axis;
+};
+
+// How near the pad at the reference comes to `bar`, m, while the target goes to `target`. The bar is clear of the line
+// to the target, and the press cap of 3 N takes the reference off that line. The desk can rise to a ramp 50 mm aside.
+double nearest_to_a_bar(const Bar& bar, const Eigen::Vector3d& target, bool ramp) {
+  Setup setup;
+  setup.gains = SoftwareImpedance{};
+  setup.cap = 3.0;
+  setup.clip_self_collision = true;
+  const Eigen::Vector3d desk = pad_at(setup.start) - Eigen::Vector3d(0.0, 0.0, 0.035);
+  const Eigen::Vector3d middle = desk + bar.at;
+  setup.bar = shared_kinematics::Capsule{"bar", 0, middle - 0.1 * bar.axis, middle + 0.1 * bar.axis, BAR_RADIUS};
+  Bench bench(setup);
+  if (ramp) {
+    const Eigen::Vector3d up = Eigen::Vector3d(0.0, -0.3, 1.0).normalized();
+    bench.arm().put({up, up.dot(desk + Eigen::Vector3d(0.0, 0.05, 0.0)), 2e4, 0.0});
+  }
+  bench.aim({0.0, 0.0, -0.036}, 3000);
+  bench.aim(target, 1);
+  check(*bench.robot().state().committed_target == hand_moved_by(setup.start, target), "the clip cuts the target");
+  double nearest = 1.0;
+  for (int i = 0; i < 4000; ++i) {
+    bench.run(1);
+    const Eigen::Vector3d off = pad_at(bench.robot().state().q_d) - middle;
+    nearest = std::min(nearest, off.cross(bar.axis).norm() - BAR_RADIUS);
+  }
+  check(bench.robot().state().guard.pressed_ticks.at("desk") > 100, "the cap does not act");
+  return nearest;
+}
+
+constexpr double LEAST_TO_THE_BAR = BAR_CLEARANCE - positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE;
+
+// The cap moves the reference forward, toward the bar, and the line to the target goes down, away from the bar.
+void the_step_of_the_press_cap_keeps_the_self_collision_clearance() {
+  const Bar in_front{{0.008, 0.0, -0.0036}, Eigen::Vector3d::UnitY()};
+  const double nearest = nearest_to_a_bar(in_front, {0.0, 0.0, -0.063}, false);
+  check(nearest >= LEAST_TO_THE_BAR, "the pad comes to " + std::to_string(nearest / MM) + " mm of the bar");
+}
+
+// The ramp lifts the pad off the desk, so the cap stops, and the reference goes straight to the target from there.
+void after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance() {
+  const Bar aside{{0.0, 0.062, -0.008}, Eigen::Vector3d::UnitX()};
+  const double nearest = nearest_to_a_bar(aside, {0.0, 0.1, -0.063}, true);
+  check(nearest >= LEAST_TO_THE_BAR, "the pad comes to " + std::to_string(nearest / MM) + " mm of the bar");
+}
+
 // The slide turns joint 4 toward the end of its range.
 void a_slide_toward_a_joint_limit_stays_in_the_joint_range() {
   Bench bench(a_stretched_arm(SoftwareImpedance{}));
@@ -398,6 +470,11 @@ int main() {
       {"a_move_off_the_side_is_not_cut", a_move_off_the_side_is_not_cut},
       {"a_stretched_arm_slides_inside_the_joint_speed_caps_and_the_box",
        a_stretched_arm_slides_inside_the_joint_speed_caps_and_the_box},
+      {"a_press_beside_a_wall_keeps_the_gripper_off_the_wall", a_press_beside_a_wall_keeps_the_gripper_off_the_wall},
+      {"the_step_of_the_press_cap_keeps_the_self_collision_clearance",
+       the_step_of_the_press_cap_keeps_the_self_collision_clearance},
+      {"after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance",
+       after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance},
       {"a_slide_toward_a_joint_limit_stays_in_the_joint_range", a_slide_toward_a_joint_limit_stays_in_the_joint_range},
       {"a_slide_keeps_the_tool_point_speed_cap", a_slide_keeps_the_tool_point_speed_cap},
       {"where_the_cap_starts_and_stops_the_slide_does_not_jump",
