@@ -11,6 +11,11 @@
   alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
   0.1.12 moves as before.
 
+### Changed
+- The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
+  margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
+  before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with
