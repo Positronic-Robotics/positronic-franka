@@ -163,6 +163,13 @@ class TrajectoryGenerator {
     return pos;
   }
 
+  // The velocity of the plan at its full pace `t` seconds after it was planned, rad/s.
+  std::array<double, 7> velocity_at(double t) const {
+    std::array<double, 7> pos, vel{}, acc;
+    if (planned_) trajectory_.at_time(std::clamp(t, 0.0, duration_), pos, vel, acc);
+    return vel;
+  }
+
   // Advances the trajectory by `dt_s` seconds and returns the position. libfranka reports a zero period
   // on the first tick, and that tick must command the start position.
   // `pace`, in [0, 1], is the share of its speed at which the plan plays: the arm stays on the path of the plan, and at
@@ -204,6 +211,9 @@ class TrajectoryGenerator {
 
   // The velocity limit of each joint at a velocity scale of 1, rad/s.
   const std::array<double, 7>& velocity_limit() const { return velocity_limit_; }
+
+  // The acceleration limit of each joint, rad/s^2.
+  double acceleration_limit() const { return input_.max_acceleration[0]; }
 
   // The share of velocity_limit() that the plans keep to, in (0, 1].
   double velocity_scale() const { return velocity_scale_; }
