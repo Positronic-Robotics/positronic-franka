@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- `Robot.set_gripper_opening(measured, commanded)` reports the gripper opening, 0 closed to 1 open. A part of
+  `arm_model` with a hull now meets the sides of the box at the lowest corner of its hull, and a finger hull with
+  offsets at the openings from `measured` to `commanded`. So a close command counts as closed at once: from then on no
+  target, plan and IK answer takes the closed fingertips past a side. A report holds for 0.25 s. With no report in
+  force, the guard holds the fingers at every opening. `State.guard.deepest` and the press cap read the measured opening
+  alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
+  0.1.12 moves as before.
+
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
   position loop measured against its own box, which stops a pad at each side. So when a torque-loop episode ended with

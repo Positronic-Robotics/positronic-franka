@@ -3,6 +3,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <pybind11/eigen.h>
@@ -43,8 +44,15 @@ inline sk::ArmModel arm_model_from(const py::handle& model) {
   for (const py::handle body : model.attr("bodies")) {
     const std::string role = py::str(body.attr("role").attr("name"));
     if (role != "PAD" && role != "RIGID") throw std::invalid_argument("a body role must be PAD or RIGID");
-    out.bodies.push_back({capsule(body.attr("capsule")), role == "PAD" ? sk::Role::kPad : sk::Role::kRigid,
-                          body.attr("in_planes").cast<bool>()});
+    sk::Body read{capsule(body.attr("capsule")), role == "PAD" ? sk::Role::kPad : sk::Role::kRigid,
+                  body.attr("in_planes").cast<bool>()};
+    // A body of shared-kinematics before 0.1.12 has no hull offsets.
+    if (py::hasattr(body, "hull_offsets")) {
+      read.hull = body.attr("hull").cast<sk::PointRows>();
+      for (const py::handle row : body.attr("hull_offsets"))
+        read.hull_offsets.push_back({row.attr("opening").cast<double>(), row.attr("offset").cast<Eigen::Vector3d>()});
+    }
+    out.bodies.push_back(std::move(read));
   }
   const py::object self = model.attr("self_collision");
   for (const py::handle c : self.attr("capsules")) out.self.capsules.push_back(capsule(c));

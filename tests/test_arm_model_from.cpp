@@ -54,6 +54,39 @@ model = sk.load_arm(urdf, sk.arm_table('fr3'), sk.gripper_table('robotiq_2f85'),
   return scope["model"];
 }
 
+// The FR3 with a gripper whose table has finger hulls that move with the opening.
+py::object fr3_with_moving_finger_hulls() {
+  py::dict scope;
+  scope["urdf"] = fr3_urdf;
+  py::exec(R"(
+import shared_kinematics as sk
+model = sk.load_arm(urdf, sk.arm_table('fr3'), sk.gripper_table('linear_4310'))
+)",
+           scope);
+  return scope["model"];
+}
+
+void each_body_keeps_its_hull_and_the_offsets_of_its_hull() {
+  const py::object source = fr3_with_moving_finger_hulls();
+  const sk::ArmModel model = arm_model_from(source);
+  const py::list bodies = source.attr("bodies");
+  check(model.bodies.size() == bodies.size(), "the model has another count of bodies");
+  int moving = 0;
+  for (std::size_t k = 0; k < model.bodies.size(); ++k) {
+    const sk::Body& read = model.bodies[k];
+    const std::string name = read.capsule.name;
+    check(read.hull == bodies[k].attr("hull").cast<sk::PointRows>(), "the hull of " + name + " differs");
+    const py::list rows = bodies[k].attr("hull_offsets");
+    check(read.hull_offsets.size() == rows.size(), "the count of hull offsets of " + name + " differs");
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      check(read.hull_offsets[i].opening == rows[i].attr("opening").cast<double>() &&
+                read.hull_offsets[i].offset == rows[i].attr("offset").cast<Eigen::Vector3d>(),
+            "a hull offset of " + name + " differs");
+    moving += !rows.empty();
+  }
+  check(moving == 2, std::to_string(moving) + " bodies have hull offsets, not the 2 fingers");
+}
+
 // A home posture where the camera is 8.5 cm from link 5, closer than the 9 cm of the arm pairs.
 Eigen::VectorXd home() {
   Eigen::VectorXd q(7);
@@ -189,6 +222,7 @@ int main(int argc, char** argv) {
   }
   py::scoped_interpreter python;
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"each_body_keeps_its_hull_and_the_offsets_of_its_hull", each_body_keeps_its_hull_and_the_offsets_of_its_hull},
       {"each_self_pair_keeps_its_own_clearance", each_self_pair_keeps_its_own_clearance},
       {"a_model_with_no_pair_clearance_attribute_keeps_the_model_clearance",
        a_model_with_no_pair_clearance_attribute_keeps_the_model_clearance},

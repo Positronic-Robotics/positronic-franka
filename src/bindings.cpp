@@ -318,6 +318,12 @@ PYBIND11_MODULE(_franka, m) {
       .def("set_workspace_bounds", &positronic_franka::Robot::set_workspace_bounds, py::arg("bounds"),
            "Set the WorkspaceBounds, or None for no bounds, and start a new guard report in the state. Only at "
            "rest: raises RuntimeError while a move is in flight or the arm moves")
+      .def("set_gripper_opening", &positronic_franka::Robot::set_gripper_opening, py::arg("measured"),
+           py::arg("commanded"),
+           "Report that the gripper is at opening measured and moves to commanded, 0 (closed) to 1 (open). The guard "
+           "then holds the finger hulls of arm_model at the sides on each opening of that move. A report holds for "
+           "0.25 s. With no report in force, the guard holds the fingers at every opening. Raises ValueError for a "
+           "value outside 0 to 1")
       .def_property_readonly("workspace_bounds", &positronic_franka::Robot::workspace_bounds,
                              "The WorkspaceBounds in force, or None")
       .def("set_control_mode", &positronic_franka::Robot::set_control_mode, releases_gil(),
