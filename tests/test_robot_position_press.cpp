@@ -48,6 +48,8 @@ constexpr double DYNAMICS_FACTOR = 0.2;
 constexpr double COLLISION_LIMIT = 20.0;
 // The height of the pad over the side at HAND_DOWN, m: over the zone of the limit.
 constexpr double START_HEIGHT = 0.035;
+// How far a finger pulls its tip up when the gripper opens, m.
+constexpr double FINGER_LIFT = 0.020;
 
 Vector7d hand_down() { return Eigen::Map<const Vector7d>(HAND_DOWN.data()); }
 
@@ -107,16 +109,31 @@ Desk desk_at(double over_the_side, double stiffness = 1e5) {
   return desk;
 }
 
-// The robot with the hand down over `desk`, its control loop ticking by hand.
+// fr3_with_pads_below_the_gripper() with a finger for the pads: its tip is the pad point when closed, and FINGER_LIFT
+// over it when open.
+shared_kinematics::ArmModel fr3_with_a_finger() {
+  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
+  shared_kinematics::Body& pads = model.bodies.back();
+  pads.capsule.a = {0, 0, 0.155 - FINGER_LIFT};
+  pads.capsule.radius = 0.001;
+  pads.hull = Eigen::RowVector3d(0.0, 0.0, 0.155);
+  pads.hull_offsets = {{0.0, Eigen::Vector3d::Zero()}, {1.0, {0.0, 0.0, -FINGER_LIFT}}};
+  return model;
+}
+
+// The robot with the hand down over `desk`, its control loop ticking by hand. With an `opening` it has the finger of
+// fr3_with_a_finger(), and reports that opening in each tick.
 class Rig {
  public:
-  explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds()) : bounds_(bounds) {
+  explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds(),
+               std::optional<double> opening = std::nullopt)
+      : bounds_(bounds), opening_(opening) {
     link().reset();
     link().use_kinematics(franka::fake::Kinematics::kFr3);
     link().place(HAND_DOWN);
     link().put_desk(desk);
     robot_.emplace("fake", franka::RealtimeConfig::kIgnore, DYNAMICS_FACTOR, InternalImpedance{}, 60.0, bounds, false,
-                   fr3_with_pads_below_the_gripper());
+                   opening ? fr3_with_a_finger() : fr3_with_pads_below_the_gripper());
     robot_->set_target_joints(hand_down());
     for (int i = 0; i < 600 && robot_->goal().status != GoalStatus::REACHED; ++i)
       std::this_thread::sleep_for(milliseconds(5));
@@ -128,11 +145,15 @@ class Rig {
     robot_->stop();
   }
   Robot& robot() { return *robot_; }
+  void report_opening() {
+    if (opening_) robot_->set_gripper_opening(*opening_, *opening_);
+  }
 
   // Lets the loop tick for `seconds`, and returns the most force on the desk in that time, N.
   double run(double seconds) {
     double most = 0.0;
     for (int i = 0; i < static_cast<int>(seconds * 1e3); ++i) {
+      report_opening();
       link().tick(1);
       most = std::max(most, link().desk_force());
       const double height = reference_height();
@@ -151,6 +172,7 @@ class Rig {
 
  private:
   WorkspaceBounds bounds_;
+  std::optional<double> opening_;
   std::optional<Robot> robot_;
   double fastest_down_ = 0.0;
   double last_height_ = 1.0;
@@ -257,7 +279,7 @@ void with_no_position_press_cap_the_pads_stop_at_the_side() {
 
 // With no force reading the pads stop where the IK stops them with no press limit.
 void with_no_force_reading_the_pads_do_not_push() {
-  for (const Desk::Reading reading : {Desk::Reading::kAllZero, Desk::Reading::kNan}) {
+  for (const Desk::Reading reading : {Desk::Reading::kAllZero, Desk::Reading::kNan, Desk::Reading::kInfinite}) {
     Desk desk = desk_at(-1.0);
     desk.reading = reading;
     Rig rig(desk);
@@ -267,6 +289,24 @@ void with_no_force_reading_the_pads_do_not_push() {
     check(std::abs(height - positronic_franka::PRESS_PARAMS.needs_reading_below) < 0.001,
           "with no reading the pad stops " + std::to_string(height) + " m over the side");
   }
+}
+
+// Under a reading over the cap a pad may go up but not down. An open finger goes up to a target at which the closed
+// finger is lower than the open one is now.
+void the_press_limit_reads_the_reported_opening() {
+  Desk desk = desk_at(-1.0);
+  Rig rig(desk, desk_bounds(), 1.0);
+  rig.report_opening();
+  rig.robot().set_target_joints(pad_at(0.015 - FINGER_LIFT));
+  rig.run(4.0);
+  check(rig.robot().goal().status == GoalStatus::REACHED, "the open finger does not reach its place over the side");
+  desk.reading_offset = 1.2 * CAP;
+  link().put_desk(desk);
+  rig.robot().set_target_joints(pad_at(0.020 - FINGER_LIFT));
+  rig.run(4.0);
+  const double tip = rig.reference_height() + FINGER_LIFT;
+  check(rig.robot().goal().status == GoalStatus::REACHED && std::abs(tip - 0.020) < 1e-4,
+        "the open finger stops " + std::to_string(tip) + " m over the side");
 }
 
 // A reading that fails during the way down stops the pads there, and they go on when it is back.
@@ -444,6 +484,7 @@ int main() {
       {"in_free_air_the_pads_reach_a_target_past_the_side", in_free_air_the_pads_reach_a_target_past_the_side},
       {"with_no_position_press_cap_the_pads_stop_at_the_side", with_no_position_press_cap_the_pads_stop_at_the_side},
       {"with_no_force_reading_the_pads_do_not_push", with_no_force_reading_the_pads_do_not_push},
+      {"the_press_limit_reads_the_reported_opening", the_press_limit_reads_the_reported_opening},
       {"a_reading_that_fails_on_the_way_down_stops_the_pads", a_reading_that_fails_on_the_way_down_stops_the_pads},
       {"targets_that_reach_the_arm_in_motion_press_under_the_collision_limit",
        targets_that_reach_the_arm_in_motion_press_under_the_collision_limit},

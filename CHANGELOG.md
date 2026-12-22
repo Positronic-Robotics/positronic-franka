@@ -3,6 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as
+  `PoseIkAnswer(q, held_by)`. `held_by` names each side of the box, and `self` for the self pairs, that keeps the flange
+  more than 1 mm (with 1 m per rad) short of the pose. A pose out of reach, or at a joint limit, names none.
+- `Robot.set_target_joints(..., held_by=...)` takes those names with the joints. A move that a side holds ends
+  `BOUNDED`. A name that is neither a side of the bounds nor `self` raises `ValueError`.
+- `Robot.set_gripper_opening(measured, commanded)` reports the gripper opening, 0 closed to 1 open. A part of
+  `arm_model` with a hull now meets the sides of the box at the lowest corner of its hull, and a finger hull with
+  offsets at the openings from `measured` to `commanded`. So a close command counts as closed at once: from then on no
+  target, plan and IK answer takes the closed fingertips past a side. A report holds for 0.25 s. With no report in
+  force, the guard holds the fingers at every opening. `State.guard.deepest` and the press cap read the measured opening
+  alone. A model whose parts have no hull keeps its capsules, so the FR3 with the 2F-85 table of shared-kinematics
+  0.1.12 moves as before.
 - `WorkspaceBounds.position_press_cap`, N: the most force with which the position loop (`InternalImpedance`) presses a
   pad toward a side with a pad allowance. With it, the position loop lets a pad past the side by the pad allowance, as
   the torque loop does. With `None`, the default, each pad stops at each side there as before, and the hash of the box
@@ -18,6 +30,17 @@
   `State.guard.pressed_ticks` and `peak_press` count the presses of the position loop too, only with this cap.
 
 ### Changed
+- **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
+  step did it: the IK (from `held_by`), the clip of the target or a brake. A target counts once at a side. Before, it
+  counted only the clip and the brake. The IK keeps each part 1 cm above its floor at a side, so a pose past a side
+  counted 0.
+- `inverse_kinematics_with_limits` solves with `shared_kinematics.ReachSolver`, on the kinematics that the robot
+  reports. The answers do not change by more than 1e-7 rad.
+- **Behaviour.** At the press cap of a side, the `SoftwareImpedance` torque loop takes only the part that presses a pad
+  past the cap out of the reference step. The part along the side goes on, so a pad slides along a desk with the press
+  at the cap. Before, the loop scaled the whole step, and the arm stopped. The cap, and the press at which it acts, do
+  not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
+  the spring, as it does under the press cap.
 - `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
   `position_press_cap` that each arm shares.
 
