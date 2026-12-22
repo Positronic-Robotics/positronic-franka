@@ -354,6 +354,92 @@ void a_brake_inside_by_its_segments_has_no_point_outside_the_range() {
                                                  " brakes stay inside a range 1 mrad past their start and points");
 }
 
+// Plays `traj` for `ticks` ticks of 1 ms at `pace`, and checks that no tick changes the speed of a joint by more than
+// `most_change` rad/s, and that the velocity is the change of the position.
+void play_at_pace(TrajectoryGenerator& traj, int ticks, double pace, double most_change) {
+  for (int i = 0; i < ticks; ++i) {
+    const std::array<double, 7> from = traj.position(), before = traj.velocity();
+    const std::array<double, 7> to = traj.step(1e-3, pace);
+    for (size_t j = 0; j < 7; ++j) {
+      check(std::abs(traj.velocity()[j] - before[j]) <= most_change, "a tick steps the speed of a joint");
+      check(std::abs((to[j] - from[j]) / 1e-3 - traj.velocity()[j]) <= 2.0 * most_change,
+            "the velocity is not the change of the position");
+    }
+  }
+}
+
+// A tick changes the speed of a joint at most by twice the acceleration limit.
+constexpr double MOST_CHANGE = 2.0 * 10.0 * DYNAMICS_FACTOR * 1e-3 + 1e-9;
+
+double fastest_joint(const std::array<double, 7>& v) {
+  double fastest = 0.0;
+  for (double x : v) fastest = std::max(fastest, std::abs(x));
+  return fastest;
+}
+
+// A pace of 0 brings the plan to rest within the acceleration limit, and it stays there. Then the plan goes on to its
+// target.
+void a_plan_at_pace_0_comes_to_rest_and_goes_on_later() {
+  TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  traj.start_at_rest(PARK);
+  check(traj.set_target(park_plus(0.4)), "plan refused");
+  play_at_pace(traj, 400, 1.0, MOST_CHANGE);
+  check(fastest_joint(traj.velocity()) > 0.4, "the plan does not move fast");
+  play_at_pace(traj, 400, 0.0, MOST_CHANGE);
+  check(fastest_joint(traj.velocity()) == 0.0, "the plan still moves");
+  const std::array<double, 7> held = traj.position();
+  play_at_pace(traj, 100, 0.0, MOST_CHANGE);
+  check(max_offset(traj.position(), held) == 0.0, "the plan leaves its hold");
+  check(traj.active(), "a held plan reads as ended");
+  play_at_pace(traj, 4000, 1.0, MOST_CHANGE);
+  const Vector7d target = park_plus(0.4);
+  for (size_t j = 0; j < 7; ++j) check(std::abs(traj.position()[j] - target[j]) < 1e-9, "the plan misses its target");
+}
+
+// A new target at each tick starts a new plan at each tick. Pace 0 still brings the arm to rest and holds it.
+void a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0() {
+  TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  traj.start_at_rest(PARK);
+  check(traj.set_target(park_plus(0.4)), "plan refused");
+  play_at_pace(traj, 400, 1.0, MOST_CHANGE);
+  std::array<double, 7> held{};
+  for (int i = 0; i < 800; ++i) {
+    if (i == 400) held = traj.position();
+    check(traj.set_target(park_plus(0.4 + 1e-5 * (i + 1))), "plan refused");
+    play_at_pace(traj, 1, 0.0, MOST_CHANGE);
+  }
+  check(max_offset(traj.position(), held) < 1e-6,
+        "the arm moves " + std::to_string(max_offset(traj.position(), held)) + " rad in its hold");
+}
+
+// New targets and new paces at random ticks keep each joint to the bound. At pace 0 the arm then comes to rest.
+void a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit() {
+  std::mt19937 rng(23);
+  std::uniform_int_distribution<> ticks(1, 200);
+  std::uniform_real_distribution<> pace(-0.5, 1.5);
+  for (int k = 0; k < 20; ++k) {
+    TrajectoryGenerator traj(DYNAMICS_FACTOR);
+    traj.start_at_rest(PARK);
+    for (int change = 0; change < 20; ++change) {
+      if (change % 2 == 0) check(traj.set_target(random_target(rng)), "plan refused");
+      play_at_pace(traj, ticks(rng), std::clamp(pace(rng), 0.0, 1.0), MOST_CHANGE);
+    }
+    play_at_pace(traj, 400, 0.0, MOST_CHANGE);
+    check(fastest_joint(traj.velocity()) == 0.0, "the arm still moves at pace 0");
+  }
+}
+
+// A step with no pace plays the plan as it is, bit for bit.
+void a_step_at_full_pace_is_the_plan() {
+  TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  traj.start_at_rest(PARK);
+  check(traj.set_target(park_plus(0.4)), "plan refused");
+  for (int i = 0; i < 1000; ++i) {
+    const std::array<double, 7> planned = traj.position_at(traj.elapsed() + 1e-3);
+    check(max_offset(traj.step(1e-3), planned) == 0.0, "a tick leaves the plan");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -375,6 +461,12 @@ int main() {
        a_brake_inside_the_range_is_the_brake_of_all_joints_together},
       {"a_brake_inside_by_its_segments_has_no_point_outside_the_range",
        a_brake_inside_by_its_segments_has_no_point_outside_the_range},
+      {"a_plan_at_pace_0_comes_to_rest_and_goes_on_later", a_plan_at_pace_0_comes_to_rest_and_goes_on_later},
+      {"a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0",
+       a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0},
+      {"a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit",
+       a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit},
+      {"a_step_at_full_pace_is_the_plan", a_step_at_full_pace_is_the_plan},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

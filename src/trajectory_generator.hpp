@@ -165,14 +165,25 @@ class TrajectoryGenerator {
 
   // Advances the trajectory by `dt_s` seconds and returns the position. libfranka reports a zero period
   // on the first tick, and that tick must command the start position.
-  std::array<double, 7> step(double dt_s) {
+  // `pace`, in [0, 1], is the share of its speed at which the plan plays: the arm stays on the path of the plan, and at
+  // 0 it rests on it. Plan and pace together change the speed of a joint at most at twice the acceleration limit.
+  std::array<double, 7> step(double dt_s, double pace = 1.0) {
     if (!planned_) return input_.current_position;
 
-    cumulative_time_ += std::max(dt_s, 0.0);
+    const double dt = std::max(dt_s, 0.0);
+    const double share = pace >= 1.0 && share_ == 1.0 ? 1.0 : share_within_acceleration_(dt, pace);
+    cumulative_time_ += share * dt;
 
     double t = std::min(cumulative_time_, duration_);
     std::array<double, 7> pos, vel, acc;
     trajectory_.at_time(t, pos, vel, acc);
+    if (share < 1.0 || share_ < 1.0) {
+      for (size_t i = 0; i < 7; ++i) {
+        vel[i] *= share;
+        acc[i] = dt > 0.0 ? (vel[i] - input_.current_velocity[i]) / dt : 0.0;
+      }
+    }
+    share_ = share;
 
     input_.current_position = pos;
     input_.current_velocity = vel;
@@ -255,6 +266,27 @@ class TrajectoryGenerator {
   double duration() const { return duration_; }
 
  private:
+  // The share of its speed nearest to `pace` that changes the speed of no joint in `dt` by more than twice the
+  // acceleration limit. The plan alone changes it by up to the limit, so the share now always keeps to that.
+  double share_within_acceleration_(double dt, double pace) const {
+    const double change = 2.0 * input_.max_acceleration[0] * dt;  // the limit is the same on each joint
+    const auto keeps = [&](double share) {
+      std::array<double, 7> pos, vel, acc;
+      trajectory_.at_time(std::min(cumulative_time_ + share * dt, duration_), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i)
+        if (std::abs(share * vel[i] - input_.current_velocity[i]) > change) return false;
+      return true;
+    };
+    double wanted = std::clamp(pace, 0.0, 1.0);
+    if (keeps(wanted)) return wanted;
+    double kept = share_;
+    for (int i = 0; i < 12; ++i) {
+      const double middle = 0.5 * (kept + wanted);
+      (keeps(middle) ? kept : wanted) = middle;
+    }
+    return kept;
+  }
+
   void set_max_velocity_() {
     for (size_t i = 0; i < 7; ++i) input_.max_velocity[i] = velocity_limit_[i] * velocity_scale_;
   }
@@ -296,6 +328,7 @@ class TrajectoryGenerator {
     cumulative_time_ = 0.0;
     duration_ = trajectory_.get_duration();
     active_ = true;
+    share_ = 1.0;
     ++plan_number_;
   }
 
@@ -325,6 +358,8 @@ class TrajectoryGenerator {
   std::optional<JointRange> brake_range_;
   std::array<double, 7> velocity_limit_{};
   double velocity_scale_ = 1.0;
+  // The share of the speed of the plan at which the last step played it.
+  double share_ = 1.0;
 };
 
 }  // namespace positronic_franka
