@@ -148,7 +148,8 @@ PYBIND11_MODULE(_franka, m) {
              "Goal.reason. The arm may still be braking when this appears")
       .value("BOUNDED", positronic_franka::GoalStatus::BOUNDED,
              "The arm settled at the committed target (State.committed_target), which the guard shortened from "
-             "the commanded target; State.bindings names where");
+             "the commanded target, or which the IK held at a side short of the commanded pose; State.bindings names "
+             "where");
 
   py::class_<positronic_franka::Goal>(m, "Goal")
       // Constructible so tests can stand one in; only the driver produces a real one.
@@ -225,8 +226,10 @@ PYBIND11_MODULE(_franka, m) {
       .def_property_readonly(
           "bindings",
           [](const positronic_franka::State& s) { return s.guard.bindings; },
-          "Per side, and 'self' for self-collision: how many targets the guard shortened or braked there, since the "
-          "last set_workspace_bounds or the start of the Robot")
+          "Per side, and 'self' for the self pairs: how many targets the box, or the arm itself, kept the arm short "
+          "of, since the last set_workspace_bounds or the start of the Robot. A target counts once at a side, whether "
+          "the IK (the held_by of set_target_joints), the clip of the target or a brake held it there. Each "
+          "set_target_joints call is a target, also with the joints of the last one")
       .def_property_readonly(
           "slowed_ticks",
           [](const positronic_franka::State& s) { return s.guard.slowed_ticks; },
@@ -265,6 +268,18 @@ PYBIND11_MODULE(_franka, m) {
           "Per joint (7,): how many targets the torque loop clamped to the goal range, since the start of the Robot. "
           "The goal range is the joint range less a band at each limit where the range brake stops the reference; "
           "such a move ends BOUNDED at the clamped target");
+
+  py::class_<positronic_franka::PoseIkAnswer>(m, "PoseIkAnswer")
+      // Constructible so tests can stand one in; only Robot.solve_pose gives a real one.
+      .def(py::init([](const positronic_franka::Vector7d& q, std::set<std::string> held_by) {
+             return positronic_franka::PoseIkAnswer{q, std::move(held_by)};
+           }),
+           py::arg("q"), py::arg("held_by") = std::set<std::string>{})
+      .def_property_readonly(
+          "q", [](const positronic_franka::PoseIkAnswer& a) { return a.q; }, "The joints (7,)")
+      .def_readonly("held_by", &positronic_franka::PoseIkAnswer::held_by,
+                    "What keeps the flange more than 1 mm, with 1 m per rad, short of the pose: sides of the box, and "
+                    "'self' for the self pairs. A pose out of reach, or at a joint limit, names none");
 
   py::class_<positronic_franka::Robot>(m, "Robot",
                                       "A connection to one arm. The constructor, set_control_mode, "
@@ -399,14 +414,25 @@ PYBIND11_MODULE(_franka, m) {
           "FR3 joint limits. Along the move from q0 (from its nearest point within the limits when q0 is outside "
           "them) the arm links stay 0.09 m apart, or as far apart as at its start when that is less, to within "
           "1 mm; returns q (7,)")
+      .def(
+          "solve_pose",
+          [](positronic_franka::Robot& r, const positronic_franka::Vector7d& flange_pose_wxyz) {
+            return r.solve_pose(flange_pose_wxyz);
+          },
+          py::arg("flange_pose_wxyz"),
+          "inverse_kinematics_with_limits(flange_pose_wxyz) with what holds the answer short of the pose: "
+          "PoseIkAnswer(q, held_by). Give both to set_target_joints")
       .def("set_target_joints", &positronic_franka::Robot::set_target_joints, releases_gil(),
            py::arg("q_target"), py::arg("deadline_s") = positronic_franka::DEFAULT_MOVE_DEADLINE_S,
+           py::arg("held_by") = std::set<std::string>{},
            "Command a joint move to target (7,); poll goal() for the outcome. The guard "
            "can shorten the target: state().committed_target is the target that the arm moves to. "
            "deadline_s bounds the move: "
            "the goal ABORTS if the arm has not settled by then; pass your own where reach, gains or "
-           "payload make the default wrong. Under InternalImpedance a move that starts a stopped position loop "
-           "first waits for the arm to come to rest: 20 readings in a row with every joint slower than "
+           "payload make the default wrong. held_by names what holds q_target short of a commanded pose, as "
+           "solve_pose gives it: State.bindings counts it, and with a side in it the move ends BOUNDED. A name that is "
+           "neither a side of the bounds nor 'self' raises ValueError. Under InternalImpedance a move that "
+           "starts a stopped position loop first waits for the arm to come to rest: 20 readings in a row with every joint slower than "
            "0.005 rad/s. It waits at most 1 s, with no move in flight and the GIL released; after that the goal "
            "ABORTS with the speeds that it read. A read that fails during the wait ABORTS the goal with the "
            "failure. Every other call returns at once, so a move in flight never "

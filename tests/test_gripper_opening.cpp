@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -156,15 +157,33 @@ void a_target_into_the_desk_stops_the_fingertip_of_the_reported_opening_at_the_d
     }
 }
 
-// The IK pushes a part out of a band above the desk.
+// The IK pushes a part out of this band above the desk, m.
+const double PUSH_BAND = sk::ReachParams{}.plane_push_band;
+
 void the_ik_stops_the_fingertip_of_the_reported_opening_over_the_desk() {
   for (const Case& c : CASES) {
     Robot robot = robot_over(a_desk(0.01), InternalImpedance{});
     if (c.report) robot.set_gripper_opening(c.report->first, c.report->second);
     const Vector7d q = robot.inverse_kinematics_with_limits(flange_pose_at(lower()), hand_down(), 1.0);
     const double height = over_the_desk(q, c.stops_at);
-    check(height > 0.0 && height < positronic_franka::IK_PLANE_PUSH_BAND + TOLERANCE,
+    check(height > 0.0 && height < PUSH_BAND + TOLERANCE,
           "with the gripper " + c.gripper + ", the IK puts the tip " + std::to_string(height) + " m over the desk");
+  }
+}
+
+// At the target, the open fingertip is over the push band of the desk, and the closed one is past the desk.
+void the_ik_names_the_desk_only_where_it_holds_the_fingertip_of_the_reported_opening() {
+  Vector7d target = hand_down();
+  while (over_the_desk(target, 1.0) > PUSH_BAND + 0.002) target(3) -= 1e-4;
+  for (const Case& c : CASES) {
+    Robot robot = robot_over(a_desk(0.01), InternalImpedance{});
+    if (c.report) robot.set_gripper_opening(c.report->first, c.report->second);
+    const auto answer = robot.solve_pose(flange_pose_at(target), hand_down(), 1.0);
+    const std::set<std::string> expected = c.stops_at == 1.0 ? std::set<std::string>{} : std::set<std::string>{"desk"};
+    check(answer.held_by == expected, "with the gripper " + c.gripper + ", the wrong sides hold the pose");
+    const double short_by = (flange_pose_at(answer.q) - flange_pose_at(target)).head<3>().norm();
+    check(expected.empty() == (short_by < 1e-3), "with the gripper " + c.gripper + ", the arm stops " +
+                                                     std::to_string(short_by) + " m short of the pose");
   }
 }
 
@@ -219,6 +238,8 @@ int main() {
        a_target_into_the_desk_stops_the_fingertip_of_the_reported_opening_at_the_desk},
       {"the_ik_stops_the_fingertip_of_the_reported_opening_over_the_desk",
        the_ik_stops_the_fingertip_of_the_reported_opening_over_the_desk},
+      {"the_ik_names_the_desk_only_where_it_holds_the_fingertip_of_the_reported_opening",
+       the_ik_names_the_desk_only_where_it_holds_the_fingertip_of_the_reported_opening},
       {"a_gripper_that_closes_on_the_way_down_stops_the_move_before_its_closed_fingertip_passes_the_desk",
        a_gripper_that_closes_on_the_way_down_stops_the_move_before_its_closed_fingertip_passes_the_desk},
       {"the_deepest_pass_is_that_of_the_measured_fingertip", the_deepest_pass_is_that_of_the_measured_fingertip},

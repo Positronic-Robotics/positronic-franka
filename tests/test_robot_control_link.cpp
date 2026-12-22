@@ -17,8 +17,10 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <new>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -946,6 +948,8 @@ void a_teleop_stream_under_the_box_and_the_clip_allocates_nothing_after_the_firs
   check(made == 0, std::to_string(tick) + " ticks of the stream make " + std::to_string(made) + " allocations");
 }
 
+using Bindings = std::map<std::string, std::uint64_t>;
+
 // A move toward `first`, then after `ticks` a move toward `second`, on the hand-ticked fake, with `bounds` and the
 // self-collision clip when `clip_self`.
 struct Retarget {
@@ -959,6 +963,7 @@ struct Retarget {
 struct RetargetRun {
   positronic_franka::Goal goal;
   positronic_franka::State state;
+  Bindings first_bindings;  // the bindings before the second move
   // The committed target of the second move, as set_target_joints gave it.
   Vector7d second_committed;
   // The least, over the ticks, of a check of the guard above its floor: its floor, or its value at the start when
@@ -989,6 +994,7 @@ RetargetRun run_retarget(const Retarget& r) {
   link().tick_by_hand();
   robot.set_target_joints(r.first);
   for (int i = 0; i < r.ticks; ++i, look()) link().tick(1);
+  run.first_bindings = robot.state().guard.bindings;
   robot.set_target_joints(r.second);
   run.second_committed = *robot.state().committed_target;
   for (int i = 0; i < 20000 && robot.goal().status == GoalStatus::IN_FLIGHT; ++i, look()) link().tick(1);
@@ -1011,9 +1017,9 @@ void a_retarget_whose_plan_brings_two_links_too_close_brakes_and_ends_bounded() 
       0.63539928011235092, 1.334850696122557;
   const RetargetRun run = run_retarget({std::nullopt, true, first, second, 258});
   check(run.goal.status == GoalStatus::BOUNDED, "the retarget does not end BOUNDED: " + run.goal.reason);
-  check(run.state.guard.bindings.count(positronic_franka::SELF_COLLISION_KEY) &&
-            run.state.guard.bindings.at(positronic_franka::SELF_COLLISION_KEY) >= 1,
-        "the brake is not counted at self-collision");
+  check(run.first_bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 1}}, "the first move is not one binding");
+  check(run.state.guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 2}},
+        "the clip and the brake of the second move are not one binding");
   check(*run.state.committed_target != run.second_committed, "the committed target is not where the brake stops");
   check((run.state.q - *run.state.committed_target).cwiseAbs().maxCoeff() < 1e-9,
         "the arm does not rest at the committed target");
@@ -1080,7 +1086,7 @@ void with_no_bounds_the_ik_is_the_ik_of_the_fr3_self_pairs() {
   for (const Vector7d& q_target : {leaning_forward(start), shoulder_back_elbow_folded()}) {
     const Vector7d pose = flange_pose_at(q_target);
     const Vector7d ours = robot.inverse_kinematics_with_limits(pose, start, 1.0);
-    check(ours == positronic_franka::solve_pose_ik(fake_fr3_flange, pose, start, 1.0), "the IK differs");
+    check(ours == positronic_franka::solve_pose_ik(fake_fr3_flange, pose, start, 1.0).q, "the IK differs");
   }
 }
 
@@ -1097,6 +1103,172 @@ void the_ik_keeps_the_parts_inside_the_wall_and_moves_toward_the_target() {
   const double before = (flange_pose_at(start).head<3>() - pose.head<3>()).norm();
   const double after = (flange_pose_at(q).head<3>() - pose.head<3>()).norm();
   check(after < before - 0.05, "the IK answer does not move the flange toward the target");
+}
+
+// The desk is at the arm base. The floor of the gripper body, a rigid part that ends level with the pad point, is 5 mm
+// above it.
+constexpr double GRIPPER_FLOOR = 0.005;
+const double PLANE_PUSH_BAND = shared_kinematics::ReachParams{}.plane_push_band;
+
+std::vector<Side> desk_at_the_base() {
+  return {{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.0, 0.0, -GRIPPER_FLOOR}};
+}
+
+// The flange pose of a tool that points down 0.45 m ahead of the base, with the pad point `height` m above the desk and
+// `ahead` m farther out.
+Vector7d pose_over_the_desk(double height, double ahead = 0.0) {
+  Vector7d straight_down;
+  straight_down << 0.0, -0.3, 0.0, -2.2, 0.0, 1.9, 0.785;
+  Vector7d pose = flange_pose_at(straight_down);
+  pose.head<3>() << 0.45 + ahead, 0.0, height + 0.155;
+  return pose;
+}
+
+// Commands the flange pose as a live command, and gives the status that the move settles with.
+GoalStatus move_to_pose(Robot& robot, const Vector7d& pose) {
+  const positronic_franka::PoseIkAnswer answer = robot.solve_pose(pose);
+  robot.set_target_joints(answer.q, positronic_franka::DEFAULT_MOVE_DEADLINE_S, answer.held_by);
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }, milliseconds(60000)),
+        "the move to a pose does not end");
+  return robot.goal().status;
+}
+
+// Puts the arm on the FR3 kinematics, and the pad point 5 cm above the desk.
+void go_over_the_desk(Robot& robot) {
+  link().use_kinematics(franka::fake::Kinematics::kFr3);
+  for (int i = 0; i < 5; ++i) move_to_pose(robot, pose_over_the_desk(0.05));
+  check((flange_pose_at(robot.state().q) - pose_over_the_desk(0.05)).head<3>().norm() < 1e-3, "the arm is not there");
+}
+
+// The IK keeps the gripper above its floor, so the guard passes the answer whole.
+void each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded() {
+  Robot robot = make_bounded_robot(WorkspaceBounds(desk_at_the_base()), InternalImpedance{}, false, 10.0);
+  go_over_the_desk(robot);
+  const Vector7d above = pose_over_the_desk(0.05), below = pose_over_the_desk(-0.05);
+  const auto bindings = [&] { return robot.state().guard.bindings; };
+  check(bindings().empty(), "a pose above the desk counts a binding");
+  for (std::uint64_t n = 1; n <= 20; ++n) {
+    check(move_to_pose(robot, below) == GoalStatus::BOUNDED, "a held move does not end BOUNDED");
+    check(bindings() == Bindings{{"desk", n}}, "a pose below the desk is not one binding at the desk");
+  }
+  check(move_to_pose(robot, above) == GoalStatus::REACHED, "the move up does not end REACHED");
+  check(bindings() == Bindings{{"desk", 20}}, "a pose above the desk counts a binding");
+  robot.stop();
+}
+
+// The clip stops the joint target at the side that held_by names.
+void a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding() {
+  Robot robot = make_bounded_robot(a_front_wall());
+  const Vector7d target = leaning_forward(current_q(robot));
+  robot.set_target_joints(target, 10.0, {"front"});
+  const auto st = robot.state();
+  check(*st.committed_target != target, "the clip does not cut the target");
+  check(st.guard.bindings == Bindings{{"front", 1}}, "one target is not one binding");
+  robot.stop();
+}
+
+// Each call is a target: with the joints of the last one, with other joints, and with no tick of the loop between.
+void each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding() {
+  Robot robot = make_bounded_robot(a_front_wall());
+  const Vector7d start = current_q(robot), past_the_wall = leaning_forward(start);
+  robot.set_target_joints(start);
+  link().tick_by_hand();
+  const auto bindings = [&] { return robot.state().guard.bindings; };
+  for (std::uint64_t n = 1; n <= 5; ++n) {
+    robot.set_target_joints(past_the_wall);
+    check(bindings() == Bindings{{"front", n}}, "an equal target is not a new target");
+  }
+  robot.set_target_joints(start);
+  robot.set_target_joints(start, positronic_franka::DEFAULT_MOVE_DEADLINE_S, {"front"});
+  check(bindings() == Bindings{{"front", 6}}, "a target with the joints of the last one takes its count");
+  link().tick(50);
+  check(bindings() == Bindings{{"front", 6}}, "the ticks of one target count again");
+  link().tick_freely();
+  robot.stop();
+}
+
+void a_target_sent_again_after_a_stop_and_a_recovery_counts_again() {
+  Robot robot = make_bounded_robot(a_front_wall());
+  const Vector7d past_the_wall = leaning_forward(current_q(robot));
+  const auto bindings = [&] { return robot.state().guard.bindings; };
+  robot.set_target_joints(past_the_wall);
+  robot.stop();
+  check(robot.recover_from_errors(), "the recovery fails");
+  check(bindings() == Bindings{{"front", 1}}, "a stop or a recovery changes the count");
+  robot.set_target_joints(past_the_wall);
+  check(bindings() == Bindings{{"front", 2}}, "the target after a recovery is not a new target");
+  robot.stop();
+}
+
+// The arm stops short of a pose out of its reach, far from the desk.
+void a_pose_out_of_reach_that_no_side_limits_counts_no_binding() {
+  Robot robot = make_bounded_robot(WorkspaceBounds(desk_at_the_base()), InternalImpedance{}, false, 10.0);
+  go_over_the_desk(robot);
+  const Vector7d far = pose_over_the_desk(0.3, 0.8);
+  for (int i = 0; i < 10; ++i)
+    check(move_to_pose(robot, far) == GoalStatus::REACHED, "a pose out of reach does not end REACHED");
+  check((flange_pose_at(robot.state().q) - far).head<3>().norm() > 0.05, "the far pose is in reach");
+  check(robot.state().guard.bindings.empty(), "a pose that no side limits counts a binding");
+  robot.stop();
+}
+
+// The IK pushes the gripper up inside a band above its floor. A push of less than 1 mm is no hold.
+void only_a_side_that_keeps_the_tool_more_than_1_mm_short_holds_the_ik() {
+  Robot robot = make_bounded_robot(WorkspaceBounds(desk_at_the_base()), InternalImpedance{}, false, 10.0);
+  go_over_the_desk(robot);
+  const double band = GRIPPER_FLOOR + PLANE_PUSH_BAND;
+  const auto held_by = [&](double height) { return robot.solve_pose(pose_over_the_desk(height)).held_by; };
+  check(held_by(band - 0.0005).empty(), "a pose 0.5 mm inside the band is held");
+  check(held_by(band - 0.002) == std::set<std::string>{"desk"}, "a pose 2 mm inside the band is not held");
+  robot.stop();
+}
+
+// The gripper is 0.5 mm inside the band of the wall ahead. Of a pose below the desk, only the desk keeps the tool.
+void a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits() {
+  std::vector<Side> sides = desk_at_the_base();
+  const double gripper_radius = 0.045, wall_band = GRIPPER_FLOOR + PLANE_PUSH_BAND;
+  sides.push_back({"front", SideKind::kSurface, -Eigen::Vector3d::UnitX(), 0.45 + gripper_radius + wall_band - 0.0005,
+                   0.0, -GRIPPER_FLOOR});
+  Robot robot = make_bounded_robot(WorkspaceBounds(sides), InternalImpedance{}, false, 10.0);
+  go_over_the_desk(robot);
+  using Sides = std::set<std::string>;
+  check(robot.solve_pose(pose_over_the_desk(-0.05)).held_by == Sides{"desk"}, "not only the desk holds the pose");
+  check(robot.solve_pose(pose_over_the_desk(0.05, 0.05)).held_by == Sides{"front"}, "not only the wall holds the pose");
+  check(robot.solve_pose(pose_over_the_desk(-0.05, 0.05)).held_by == Sides{"desk", "front"},
+        "the desk and the wall do not both hold a pose past both");
+  robot.stop();
+}
+
+void a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move() {
+  Robot robot = make_bounded_robot(a_desk());
+  bool refused = false;
+  try {
+    robot.set_target_joints(current_q(robot), 1.0, {"ceiling"});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  check(refused && robot.goal().status == GoalStatus::NONE, "a hold at a side that the bounds do not have is taken");
+}
+
+// The pose folds the arm onto itself, inside its joint limits. The box holds nothing, so the move ends REACHED.
+void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self() {
+  Robot robot = make_robot(10.0);
+  go_over_the_desk(robot);
+  check(robot.state().guard.bindings.empty(), "a pose over the desk counts a binding");
+  Vector7d folded = pose_over_the_desk(0.05);
+  folded.head<3>() << 0.05, 0.0, 0.10;
+  // The first solve runs out of its steps on the way to the fold, so it names no hold.
+  move_to_pose(robot, folded);
+  check(robot.state().guard.bindings.empty(), "a solve still on its way counts a binding");
+  for (int i = 0; i < 20; ++i) {
+    const GoalStatus status = move_to_pose(robot, folded);
+    check(status != GoalStatus::BOUNDED, "a held move ends BOUNDED");
+    check(status == GoalStatus::REACHED, "a held move ends short: " + robot.goal().reason);
+  }
+  check((flange_pose_at(robot.state().q) - folded).head<3>().norm() > 0.02, "the arm reaches the folded pose");
+  check(robot.state().guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 20}},
+        "20 held poses are not 20 bindings at self");
+  robot.stop();
 }
 
 // The torque loop slows the reference near the wall, keeps it inside the floors, and brings it close to the committed
@@ -1642,6 +1814,24 @@ int main() {
       {"with_no_bounds_the_ik_is_the_ik_of_the_fr3_self_pairs", with_no_bounds_the_ik_is_the_ik_of_the_fr3_self_pairs},
       {"the_ik_keeps_the_parts_inside_the_wall_and_moves_toward_the_target",
        the_ik_keeps_the_parts_inside_the_wall_and_moves_toward_the_target},
+      {"each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded",
+       each_pose_that_the_ik_holds_at_a_side_counts_one_binding_there_and_ends_bounded},
+      {"each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding",
+       each_target_of_a_stream_faster_than_the_loop_counts_its_own_binding},
+      {"a_target_sent_again_after_a_stop_and_a_recovery_counts_again",
+       a_target_sent_again_after_a_stop_and_a_recovery_counts_again},
+      {"a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding",
+       a_target_that_the_ik_and_the_clip_hold_at_one_side_counts_one_binding},
+      {"a_pose_out_of_reach_that_no_side_limits_counts_no_binding",
+       a_pose_out_of_reach_that_no_side_limits_counts_no_binding},
+      {"only_a_side_that_keeps_the_tool_more_than_1_mm_short_holds_the_ik",
+       only_a_side_that_keeps_the_tool_more_than_1_mm_short_holds_the_ik},
+      {"a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits",
+       a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits},
+      {"a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move",
+       a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move},
+      {"each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self",
+       each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self},
       {"the_torque_loop_slows_the_reference_near_a_side_and_brings_it_to_the_committed_target",
        the_torque_loop_slows_the_reference_near_a_side_and_brings_it_to_the_committed_target},
       {"near_a_side_the_torque_loop_reference_keeps_to_its_joint_cap",
