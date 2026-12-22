@@ -368,8 +368,8 @@ void play_at_pace(TrajectoryGenerator& traj, int ticks, double pace, double most
   }
 }
 
-// A tick at most changes a joint speed by the acceleration limit of the plan and of the pace together.
-constexpr double MOST_CHANGE = 2.0 * 10.0 * DYNAMICS_FACTOR * 1e-3 * 1.01;
+// A tick changes the speed of a joint at most by twice the acceleration limit.
+constexpr double MOST_CHANGE = 2.0 * 10.0 * DYNAMICS_FACTOR * 1e-3 + 1e-9;
 
 double fastest_joint(const std::array<double, 7>& v) {
   double fastest = 0.0;
@@ -412,6 +412,23 @@ void a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0() {
         "the arm moves " + std::to_string(max_offset(traj.position(), held)) + " rad in its hold");
 }
 
+// New targets and new paces at random ticks keep each joint to the bound. At pace 0 the arm then comes to rest.
+void a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit() {
+  std::mt19937 rng(23);
+  std::uniform_int_distribution<> ticks(1, 200);
+  std::uniform_real_distribution<> pace(-0.5, 1.5);
+  for (int k = 0; k < 20; ++k) {
+    TrajectoryGenerator traj(DYNAMICS_FACTOR);
+    traj.start_at_rest(PARK);
+    for (int change = 0; change < 20; ++change) {
+      if (change % 2 == 0) check(traj.set_target(random_target(rng)), "plan refused");
+      play_at_pace(traj, ticks(rng), std::clamp(pace(rng), 0.0, 1.0), MOST_CHANGE);
+    }
+    play_at_pace(traj, 400, 0.0, MOST_CHANGE);
+    check(fastest_joint(traj.velocity()) == 0.0, "the arm still moves at pace 0");
+  }
+}
+
 // A step with no pace plays the plan as it is, bit for bit.
 void a_step_at_full_pace_is_the_plan() {
   TrajectoryGenerator traj(DYNAMICS_FACTOR);
@@ -447,6 +464,8 @@ int main() {
       {"a_plan_at_pace_0_comes_to_rest_and_goes_on_later", a_plan_at_pace_0_comes_to_rest_and_goes_on_later},
       {"a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0",
        a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0},
+      {"a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit",
+       a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit},
       {"a_step_at_full_pace_is_the_plan", a_step_at_full_pace_is_the_plan},
   };
   int failed = 0;

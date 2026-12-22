@@ -166,7 +166,7 @@ class TrajectoryGenerator {
   // Advances the trajectory by `dt_s` seconds and returns the position. libfranka reports a zero period
   // on the first tick, and that tick must command the start position.
   // `pace`, in [0, 1], is the share of its speed at which the plan plays: the arm stays on the path of the plan, and at
-  // 0 it rests on it. The pace changes the speed of a joint at most at the acceleration limit.
+  // 0 it rests on it. Plan and pace together change the speed of a joint at most at twice the acceleration limit.
   std::array<double, 7> step(double dt_s, double pace = 1.0) {
     if (!planned_) return input_.current_position;
 
@@ -266,18 +266,25 @@ class TrajectoryGenerator {
   double duration() const { return duration_; }
 
  private:
-  // `pace`, moved so that the fastest joint changes its speed in `dt` at most by the acceleration limit.
+  // The share of its speed nearest to `pace` that changes the speed of no joint in `dt` by more than twice the
+  // acceleration limit. The plan alone changes it by up to the limit, so the share now always keeps to that.
   double share_within_acceleration_(double dt, double pace) const {
-    std::array<double, 7> pos, vel, acc;
-    trajectory_.at_time(std::min(cumulative_time_ + dt, duration_), pos, vel, acc);
-    double planned = 0.0, now = 0.0;
-    for (size_t i = 0; i < 7; ++i) {
-      planned = std::max(planned, std::abs(vel[i]));
-      now = std::max(now, std::abs(input_.current_velocity[i]));
+    const double change = 2.0 * input_.max_acceleration[0] * dt;  // the limit is the same on each joint
+    const auto keeps = [&](double share) {
+      std::array<double, 7> pos, vel, acc;
+      trajectory_.at_time(std::min(cumulative_time_ + share * dt, duration_), pos, vel, acc);
+      for (size_t i = 0; i < 7; ++i)
+        if (std::abs(share * vel[i] - input_.current_velocity[i]) > change) return false;
+      return true;
+    };
+    double wanted = std::clamp(pace, 0.0, 1.0);
+    if (keeps(wanted)) return wanted;
+    double kept = share_;
+    for (int i = 0; i < 12; ++i) {
+      const double middle = 0.5 * (kept + wanted);
+      (keeps(middle) ? kept : wanted) = middle;
     }
-    if (!(planned > 0.0)) return std::clamp(pace, 0.0, 1.0);
-    const double change = input_.max_acceleration[0] * dt;  // the limit is the same on each joint
-    return std::clamp(std::clamp(pace, (now - change) / planned, (now + change) / planned), 0.0, 1.0);
+    return kept;
   }
 
   void set_max_velocity_() {
