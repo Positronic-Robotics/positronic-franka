@@ -28,7 +28,8 @@ enum class GoalStatus {
   // `Goal::reason` says which. The arm may still be braking when this appears; read `state()` if
   // that matters.
   ABORTED,
-  // The arm settled at the committed target, which the guard shortened from the commanded target.
+  // The arm settled at the committed target, which the guard shortened from the commanded target, or which the IK held
+  // at a side short of the commanded pose.
   BOUNDED,
 };
 
