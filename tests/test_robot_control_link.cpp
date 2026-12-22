@@ -1260,7 +1260,11 @@ void each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_s
   // The first solve runs out of its steps on the way to the fold, so it names no hold.
   move_to_pose(robot, folded);
   check(robot.state().guard.bindings.empty(), "a solve still on its way counts a binding");
-  for (int i = 0; i < 20; ++i) check(move_to_pose(robot, folded) == GoalStatus::REACHED, "a held move ends BOUNDED");
+  for (int i = 0; i < 20; ++i) {
+    const GoalStatus status = move_to_pose(robot, folded);
+    check(status != GoalStatus::BOUNDED, "a held move ends BOUNDED");
+    check(status == GoalStatus::REACHED, "a held move ends short: " + robot.goal().reason);
+  }
   check((flange_pose_at(robot.state().q) - folded).head<3>().norm() > 0.02, "the arm reaches the folded pose");
   check(robot.state().guard.bindings == Bindings{{positronic_franka::SELF_COLLISION_KEY, 20}},
         "20 held poses are not 20 bindings at self");
