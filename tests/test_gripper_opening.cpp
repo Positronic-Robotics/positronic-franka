@@ -250,6 +250,58 @@ void a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_th
   }
 }
 
+// The hand turns about the vertical joint 1, 2 mm over the desk at the open fingertip, while the gripper closes.
+void a_close_during_a_move_raises_the_hand_once_the_arm_rests() {
+  for (const positronic_franka::ControlMode& mode :
+       {positronic_franka::ControlMode(InternalImpedance{}), positronic_franka::ControlMode(SoftwareImpedance{})}) {
+    Robot robot = robot_over(a_desk_under_the_open_fingertip(), mode);
+    robot.set_gripper_opening(1.0, 1.0);
+    robot.set_target_joints(hand_down());
+    check(wait_until([&] { return robot.goal().status == GoalStatus::REACHED; }), "the arm does not come to rest");
+    link().tick_by_hand();
+    Vector7d target = hand_down();
+    target(0) += 0.3;
+    robot.set_target_joints(target);
+    link().tick(50);
+    for (int i = 1; i <= 20; ++i) {
+      robot.set_gripper_opening(1.0 - i / 20.0, 0.0);
+      check(!robot.make_room_for_the_gripper(), "a raise takes the place of a move in flight");
+      link().tick(1);
+    }
+    link().tick_freely();
+    check(wait_until([&] {
+            robot.set_gripper_opening(0.0, 0.0);
+            return robot.goal().status != GoalStatus::IN_FLIGHT;
+          }),
+          "the move does not end");
+    check(wait_until([&] {
+            robot.set_gripper_opening(0.0, 0.0);
+            return robot.make_room_for_the_gripper();
+          }, milliseconds(2000)),
+          "the arm at rest does not make room for the gripper that closed on the way");
+    const double height = over_a_desk_under_the_open_fingertip(*robot.state().committed_target, 0.0);
+    check(std::abs(height) < TOLERANCE, "the closed tip ends " + std::to_string(height) + " m over the desk");
+    robot.stop();
+  }
+}
+
+// A joint that moves with no move in flight, as when a hand guides the arm or a stopped move brakes.
+void a_close_at_an_arm_that_moves_with_no_goal_raises_the_hand_once_the_arm_rests() {
+  for (const positronic_franka::ControlMode& mode :
+       {positronic_franka::ControlMode(InternalImpedance{}), positronic_franka::ControlMode(SoftwareImpedance{})}) {
+    Robot robot = robot_over(a_desk_under_the_open_fingertip(), mode);
+    link().guide({0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    for (const double opening : {1.0, 0.5, 0.0}) {
+      robot.set_gripper_opening(opening, 0.0);
+      check(!robot.make_room_for_the_gripper(), "an arm that moves takes a raise");
+    }
+    link().guide({});
+    robot.set_gripper_opening(0.0, 0.0);
+    check(robot.make_room_for_the_gripper(), "the arm at rest does not make room for the gripper that closed");
+    robot.stop();
+  }
+}
+
 void a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm() {
   struct Rest {
     std::string gripper;
@@ -332,6 +384,10 @@ int main() {
       {"the_deepest_pass_is_that_of_the_measured_fingertip", the_deepest_pass_is_that_of_the_measured_fingertip},
       {"a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk",
        a_close_over_the_desk_at_an_arm_that_stands_still_raises_the_hand_to_put_the_closed_fingertip_at_the_desk},
+      {"a_close_during_a_move_raises_the_hand_once_the_arm_rests",
+       a_close_during_a_move_raises_the_hand_once_the_arm_rests},
+      {"a_close_at_an_arm_that_moves_with_no_goal_raises_the_hand_once_the_arm_rests",
+       a_close_at_an_arm_that_moves_with_no_goal_raises_the_hand_once_the_arm_rests},
       {"a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm",
        a_gripper_move_with_room_or_with_no_report_in_force_does_not_move_the_arm},
       {"the_move_off_the_sides_is_the_shortest_that_makes_room_at_every_side",

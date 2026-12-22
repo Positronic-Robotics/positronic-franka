@@ -29,6 +29,12 @@ class GripperOpening {
     fresh_until_ = now + GRIPPER_REPORT_FRESH_FOR;
   }
 
+  // Whether a report is in force.
+  bool known(Clock::time_point now = Clock::now()) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return now < fresh_until_;
+  }
+
   // Where the fingers are now.
   shared_kinematics::Opening measured(Clock::time_point now = Clock::now()) const {
     std::lock_guard<std::mutex> lk(mutex_);

@@ -29,12 +29,14 @@ inline std::optional<Eigen::Vector3d> shortest_move(const Eigen::MatrixX3d& norm
   return move;
 }
 
-// The shortest move of the hand off the sides, in the arm base frame, m, after which the gripper can go from the
-// opening `measured` to the end of `motion` at joints `q` with no part deeper past its floor than now. Empty when the
+// The shortest move of the hand off the sides, in the arm base frame, m, after which the gripper can make `motion` at
+// joints `q` with no part deeper past its floor than at the end of `before` where it is less deep. Empty when the
 // gripper has room, and when no move makes room at every side.
 inline std::optional<Eigen::Vector3d> move_off_the_sides(const sk::Guard& guard, const Vector7d& q,
-                                                         const sk::Opening& measured, const sk::Opening& motion) {
-  const std::vector<sk::PlaneDistance> now = guard.distances(q, {}, measured).planes;
+                                                         const sk::Opening& before, const sk::Opening& motion) {
+  std::vector<sk::PlaneDistance> now = guard.distances(q, {}, before.start).planes;
+  const std::vector<sk::PlaneDistance> at_end = guard.distances(q, {}, before.end).planes;
+  for (std::size_t k = 0; k < now.size(); ++k) now[k].distance = std::max(now[k].distance, at_end[k].distance);
   const std::vector<sk::PlaneDistance> closing = guard.distances(q, {}, motion).planes;
   if (now.empty()) return std::nullopt;
   const std::vector<sk::Plane>& sides = guard.planes();
@@ -56,8 +58,8 @@ inline std::optional<Eigen::Vector3d> move_off_the_sides(const sk::Guard& guard,
 // gives the ToolKinematics of the flange in the arm base frame.
 template <typename Kinematics>
 std::optional<Vector7d> room_for_a_close(const Kinematics& kinematics, const sk::Guard& guard, const Vector7d& q,
-                                         const sk::Opening& measured, const sk::Opening& motion) {
-  const std::optional<Eigen::Vector3d> move = move_off_the_sides(guard, q, measured, motion);
+                                         const sk::Opening& before, const sk::Opening& motion) {
+  const std::optional<Eigen::Vector3d> move = move_off_the_sides(guard, q, before, motion);
   if (!move) return std::nullopt;
   const Eigen::Matrix4d flange = kinematics(q).pose;
   const Eigen::Quaterniond turn(Eigen::Matrix3d(flange.topLeftCorner<3, 3>()));

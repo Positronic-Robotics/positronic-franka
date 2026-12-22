@@ -325,10 +325,11 @@ PYBIND11_MODULE(_franka, m) {
            "0.25 s. With no report in force, the guard holds the fingers at every opening. Raises ValueError for a "
            "value outside 0 to 1")
       .def("make_room_for_the_gripper", &positronic_franka::Robot::make_room_for_the_gripper, releases_gil(),
-           "Command a move off the sides when the gripper move of set_gripper_opening takes a part past its floor at "
-           "an arm that stands still, for example a close of a 2F-85 near the desk, whose tips go down as they close. "
-           "The flange keeps its rotation. Returns whether it commands one: not with a move in flight, with no report "
-           "in force, with room for the gripper move, or when no move makes room at every side")
+           "Command a move off the sides at an arm at rest when a gripper move takes a part past its floor, for "
+           "example a close of a 2F-85 near the desk, whose tips go down as they close. Call it after each "
+           "set_gripper_opening: while the arm moves it only keeps the openings, and the next call at rest makes the "
+           "room. The flange keeps its rotation. Returns whether it commands one: not with no report in force, with "
+           "room for the gripper move, or when no move makes room at every side")
       .def_property_readonly("workspace_bounds", &positronic_franka::Robot::workspace_bounds,
                              "The WorkspaceBounds in force, or None")
       .def("set_control_mode", &positronic_franka::Robot::set_control_mode, releases_gil(),

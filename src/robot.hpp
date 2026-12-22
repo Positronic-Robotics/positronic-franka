@@ -264,16 +264,26 @@ class Robot {
   // meets them at every opening. Raises std::invalid_argument for a value outside 0 to 1.
   void set_gripper_opening(double measured, double commanded) { gripper_.report(measured, commanded); }
 
-  // Commands a move off the sides, when the gripper move of the last report takes a part past its floor at an arm that
-  // stands still. The flange keeps its rotation. Returns whether it commands one: not with a move in flight, with no
-  // report in force (the measured and the commanded openings are then the same), with room for the gripper move, or when
-  // no move makes room at every side.
+  // Commands a move off the sides at an arm at rest, when a gripper move takes a part past its floor: the move of the
+  // last report, and each one since the last call that found the arm at rest. So call it after each report. The flange
+  // keeps its rotation. Returns whether it commands one: not with no report in force, with room for the gripper, or
+  // when no move makes room at every side.
   bool make_room_for_the_gripper() {
-    const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
-    if (!guard || goal().status == GoalStatus::IN_FLIGHT) return false;
+    std::lock_guard<std::mutex> lk(room_mutex_);
     const GripperOpening::Clock::time_point now = GripperOpening::Clock::now();
-    const std::optional<Vector7d> room = room_for_a_close(flange_kinematics_(), *guard, reference_now_(),
-                                                          gripper_.measured(now), gripper_.to_commanded(now));
+    const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
+    if (!guard) openings_since_rest_.reset();
+    if (!guard || !gripper_.known(now)) return false;
+    const double measured = gripper_.measured(now).start;
+    const sk::Opening since = openings_since_rest_.value_or(sk::Opening(measured));
+    const sk::Opening before(std::min(since.start, measured), std::max(since.end, measured));
+    if (!at_rest_()) {
+      openings_since_rest_ = before;
+      return false;
+    }
+    openings_since_rest_.reset();
+    const std::optional<Vector7d> room =
+        room_for_a_close(flange_kinematics_(), *guard, reference_now_(), before, gripper_.to_commanded(now));
     if (room) set_target_joints(*room);
     return room.has_value();
   }
@@ -1420,6 +1430,9 @@ private:
   const sk::ArmModel arm_model_;
   // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.
   GripperOpening gripper_;
+  // The measured openings since the last make_room_for_the_gripper that found the arm at rest; empty for none.
+  std::mutex room_mutex_;
+  std::optional<sk::Opening> openings_since_rest_;
   // The guard: the workspace bounds, its core guards, what it did, and the target it let through. Written only at
   // rest or by the caller of set_target_joints.
   std::mutex guard_mutex_;
