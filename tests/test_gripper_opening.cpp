@@ -60,7 +60,8 @@ constexpr double TOLERANCE = positronic_franka::IK_SELF_COLLISION_PATH_TOLERANCE
 sk::ArmModel fr3_with_a_fingertip() {
   sk::ArmModel model = positronic_franka::fr3_arm_model();
   sk::Body tip{{"tip", positronic_franka::FR3_FLANGE_LINK, {0, 0, 0.140}, {0, 0, 0.155}, 0.002}, sk::Role::kPad};
-  tip.hull = Eigen::RowVector3d(0.0, 0.0, 0.155);
+  tip.hull.resize(1, 3);
+  tip.hull << 0.0, 0.0, 0.155;
   tip.hull_offsets = {{0.0, Eigen::Vector3d::Zero()}, {1.0, {0.0, 0.0, -TIP_RISE}}};
   model.bodies.push_back(tip);
   return model;
