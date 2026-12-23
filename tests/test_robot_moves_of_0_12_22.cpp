@@ -1,16 +1,18 @@
 // Checks that a Robot with no joint_limit_margin moves the arm as positronic-franka 0.12.22 does, on the fake libfranka
-// in tests/fake_franka. tests/data/moves_of_0_12_22.txt holds the output of `test_robot_moves_of_0_12_22 write` on the
-// sources of 0.12.22. The robot-control-link job of .github/workflows/tests.yaml builds it.
+// in tests/fake_franka. With no argument it prints the moves of the sources that it is built on. With a file of such
+// moves it compares its own with them. Make both on one machine with one compiler: the joints change with the rounding.
+// The robot-control-link job of .github/workflows/tests.yaml builds it on both versions.
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +29,7 @@
 namespace {
 
 using positronic_franka::ControlMode;
+using positronic_franka::GoalStatus;
 using positronic_franka::InternalImpedance;
 using positronic_franka::Robot;
 using positronic_franka::SideKind;
@@ -42,6 +45,9 @@ struct Stream {
   double desk;
   // One target of so many is compared.
   std::size_t each;
+  // Each move of the position loop ends before the next target comes. A target that comes in a move starts a plan that
+  // changes with the rounding of the compiler.
+  bool waits;
 };
 
 // The committed target when the next target comes, and the reference of the torque loop then. The command of the
@@ -55,7 +61,7 @@ struct Row {
 Stream random_around(const std::string& name, const Vector7d& start, double spread) {
   std::mt19937 rng(7);
   const shared_kinematics::Chain chain = positronic_franka::fr3_arm_model().chain;
-  Stream out{name, {{0, start}}, 1.0, 1};
+  Stream out{name, {{0, start}}, 1.0, 1, true};
   for (int i = 1; i <= 25; ++i) {
     Vector7d q = start;
     for (int j = 0; j < 7; ++j) q(j) += spread * (2.0 * static_cast<double>(rng()) / 4294967295.0 - 1.0);
@@ -85,7 +91,8 @@ std::uint64_t play(const Stream& stream, const std::string& loop, const ControlM
   link.place(array(stream.targets[0].q));
   SoftArm arm({{0.0, 0.0, 0.155}});
   arm.put({Eigen::Vector3d::UnitZ(), side, 2e4, 0.0});
-  if (std::holds_alternative<SoftwareImpedance>(mode))
+  const bool in_torques = std::holds_alternative<SoftwareImpedance>(mode);
+  if (in_torques)
     link.move_by_torques(
         [&](franka::RobotState& state, const std::array<double, 7>& torque) { arm.move(state, torque); });
   Robot robot("fake", franka::RealtimeConfig::kIgnore, 0.2, mode, 60.0, bounds, true,
@@ -97,11 +104,13 @@ std::uint64_t play(const Stream& stream, const std::string& loop, const ControlM
   for (std::size_t i = 1; i < stream.targets.size(); ++i) {
     robot.set_target_joints(stream.targets[i].q);
     link.tick(i + 1 < stream.targets.size() ? stream.targets[i + 1].ms - stream.targets[i].ms : 3000);
+    if (stream.waits && !in_torques)
+      for (int s = 0; s < 60 && robot.goal().status == GoalStatus::IN_FLIGHT; ++s) link.tick(1000);
     if (i % stream.each) continue;
     const auto state = robot.state();
     Row row{loop + "-" + stream.name + "-" + std::to_string(i), {}};
     row.joints.assign(state.committed_target->begin(), state.committed_target->end());
-    if (std::holds_alternative<SoftwareImpedance>(mode))
+    if (in_torques)
       row.joints.insert(row.joints.end(), state.q_d.begin(), state.q_d.end());
     rows.push_back(row);
   }
@@ -111,14 +120,11 @@ std::uint64_t play(const Stream& stream, const std::string& loop, const ControlM
   return pressed.count("desk") ? pressed.at("desk") : 0;
 }
 
-const std::filesystem::path MOVES = "tests/data/moves_of_0_12_22.txt";
-
-std::vector<Row> read_moves() {
-  std::ifstream in(MOVES);
-  if (!in) throw std::runtime_error("cannot read " + MOVES.string() + " from the working directory");
+std::vector<Row> read_moves(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read " + path.string());
   std::vector<Row> out;
   for (std::string line; std::getline(in, line);) {
-    if (line.empty() || line[0] == '#') continue;
     std::istringstream words(line);
     Row row;
     words >> row.move;
@@ -138,38 +144,33 @@ int main(int argc, char** argv) {
                                {37, 37, 37, 2, 2, 2});
   std::vector<Row> rows;
   int failed = 0;
-  for (const Stream& stream : {Stream{"recorded", teleop_joint_targets(), 0.02, 10},
+  for (const Stream& stream : {Stream{"recorded", teleop_joint_targets(), 0.02, 10, false},
                                random_around("random", hand_down, 0.15), random_around("stretched", stretched, 0.1)}) {
     play(stream, "position", InternalImpedance{}, rows);
     for (const auto& [loop, mode] : {std::pair{"torque", SoftwareImpedance{}}, std::pair{"soft", soft}}) {
       const std::uint64_t pressed = play(stream, loop, mode, rows);
       std::cerr << loop << " " << stream.name << ": the press cap acts at " << pressed << " ticks\n";
       if (pressed > 100) continue;
-      std::cout << "FAIL the press cap does not act in " << loop << "-" << stream.name << "\n";
+      std::cerr << "FAIL the press cap does not act in " << loop << "-" << stream.name << "\n";
       ++failed;
     }
   }
-  if (argc > 1 && std::string(argv[1]) == "write") {
-    std::cout << "# The move, and the committed target of 0.12.22, joints 1 .. 7 in rad. Then the reference of "
-                 "the torque loop.\n";
+  if (argc < 2) {
+    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     for (const Row& row : rows) {
       std::cout << row.move;
-      for (const double q : row.joints) {
-        char text[32];
-        std::snprintf(text, sizeof text, " %.6f", q);
-        std::cout << text;
-      }
+      for (const double q : row.joints) std::cout << " " << q;
       std::cout << "\n";
     }
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  const std::vector<Row> before = read_moves();
+  const std::vector<Row> before = read_moves(argv[1]);
   if (before.size() != rows.size()) {
-    std::cout << "FAIL " << MOVES << " has " << before.size() << " moves, not " << rows.size() << "\n";
+    std::cout << "FAIL " << argv[1] << " has " << before.size() << " moves, not " << rows.size() << "\n";
     return EXIT_FAILURE;
   }
-  // The two versions round in another order, rad. A build with fused multiply-add changes the plans by more.
-  constexpr double SAME = 2e-6;
+  // The two versions round in another order, rad.
+  constexpr double SAME = 1e-9;
   double most = 0.0;
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const bool same_move = rows[i].move == before[i].move && rows[i].joints.size() == before[i].joints.size();
