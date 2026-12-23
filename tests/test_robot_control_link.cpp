@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -21,7 +20,6 @@
 #include <new>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -34,6 +32,7 @@
 #include "fr3_with_gripper.hpp"
 #include "pads_below_the_gripper.hpp"
 #include "robot.hpp"
+#include "teleop_joint_targets.hpp"
 
 namespace {
 
@@ -837,30 +836,6 @@ void a_target_at_each_tick_still_slows_near_a_side() {
 }
 
 // One joint target of a recorded stream, and when it came.
-struct TimedTarget {
-  int ms = 0;
-  Vector7d q;
-};
-
-// The recorded teleop stream in tests/data, read from the repository root.
-std::vector<TimedTarget> teleop_joint_targets() {
-  const char* path = "tests/data/teleop_joint_targets.txt";
-  std::ifstream in(path);
-  check(in.good(), std::string("cannot read ") + path + " from the working directory");
-  std::vector<TimedTarget> targets;
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream row(line);
-    TimedTarget target;
-    row >> target.ms;
-    for (int i = 0; i < 7; ++i) row >> target.q(i);
-    check(!row.fail(), std::string("a bad line in ") + path);
-    targets.push_back(target);
-  }
-  return targets;
-}
-
 // The FR3 with a gripper, its parts bounded by the box, and the gripper in the self pairs of the clip.
 shared_kinematics::ArmModel fr3_with_gripper_bounded_and_in_the_self_pairs() {
   shared_kinematics::ArmModel model = fr3_with_gripper_self_pairs();

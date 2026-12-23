@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -21,6 +22,7 @@
 #include "pads_below_the_gripper.hpp"
 #include "robot.hpp"
 #include "soft_arm.hpp"
+#include "teleop_joint_targets.hpp"
 
 namespace {
 
@@ -31,17 +33,6 @@ using positronic_franka::SideKind;
 using positronic_franka::SoftwareImpedance;
 using positronic_franka::Vector7d;
 using positronic_franka::WorkspaceBounds;
-
-constexpr const char* RECORDED_TARGETS = "tests/data/teleop_joint_targets.txt";
-constexpr const char* MOVES = "tests/data/moves_of_0_12_22.txt";
-constexpr double PRESS_CAP = 5.0;  // N
-// The two versions round in another order, rad. A build with fused multiply-add changes the plans by more.
-constexpr double SAME = 2e-6;
-
-struct TimedTarget {
-  int ms;
-  Vector7d q;
-};
 
 struct Stream {
   std::string name;
@@ -59,21 +50,6 @@ struct Row {
   std::string move;
   std::vector<double> joints;
 };
-
-Stream recorded() {
-  std::ifstream in(RECORDED_TARGETS);
-  if (!in) throw std::runtime_error("run this test from the root of the repository");
-  Stream out{"recorded", {}, 0.02, 10};
-  for (std::string line; std::getline(in, line);) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream row(line);
-    TimedTarget target;
-    row >> target.ms;
-    for (int j = 0; j < 7; ++j) row >> target.q(j);
-    out.targets.push_back(target);
-  }
-  return out;
-}
 
 // Targets around `start`, each joint up to `spread` rad from it.
 Stream random_around(const std::string& name, const Vector7d& start, double spread) {
@@ -100,6 +76,7 @@ std::uint64_t play(const Stream& stream, const std::string& loop, const ControlM
   double lowest = 1e9;
   for (const TimedTarget& target : stream.targets) lowest = std::min(lowest, pad_height(at_0, target.q));
   const double side = std::min(lowest + stream.desk, pad_height(at_0, stream.targets[0].q) - 0.01);
+  constexpr double PRESS_CAP = 5.0;  // N
   const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -side, 0.03, -0.005}},
                                Eigen::Matrix4d::Identity(), 0.02, PRESS_CAP);
   franka::fake::Link& link = franka::fake::link();
@@ -134,9 +111,11 @@ std::uint64_t play(const Stream& stream, const std::string& loop, const ControlM
   return pressed.count("desk") ? pressed.at("desk") : 0;
 }
 
+const std::filesystem::path MOVES = "tests/data/moves_of_0_12_22.txt";
+
 std::vector<Row> read_moves() {
   std::ifstream in(MOVES);
-  if (!in) throw std::runtime_error("run this test from the root of the repository");
+  if (!in) throw std::runtime_error("cannot read " + MOVES.string() + " from the working directory");
   std::vector<Row> out;
   for (std::string line; std::getline(in, line);) {
     if (line.empty() || line[0] == '#') continue;
@@ -159,8 +138,8 @@ int main(int argc, char** argv) {
                                {37, 37, 37, 2, 2, 2});
   std::vector<Row> rows;
   int failed = 0;
-  for (const Stream& stream : {recorded(), random_around("random", hand_down, 0.15),
-                               random_around("stretched", stretched, 0.1)}) {
+  for (const Stream& stream : {Stream{"recorded", teleop_joint_targets(), 0.02, 10},
+                               random_around("random", hand_down, 0.15), random_around("stretched", stretched, 0.1)}) {
     play(stream, "position", InternalImpedance{}, rows);
     for (const auto& [loop, mode] : {std::pair{"torque", SoftwareImpedance{}}, std::pair{"soft", soft}}) {
       const std::uint64_t pressed = play(stream, loop, mode, rows);
@@ -189,6 +168,8 @@ int main(int argc, char** argv) {
     std::cout << "FAIL " << MOVES << " has " << before.size() << " moves, not " << rows.size() << "\n";
     return EXIT_FAILURE;
   }
+  // The two versions round in another order, rad. A build with fused multiply-add changes the plans by more.
+  constexpr double SAME = 2e-6;
   double most = 0.0;
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const bool same_move = rows[i].move == before[i].move && rows[i].joints.size() == before[i].joints.size();
