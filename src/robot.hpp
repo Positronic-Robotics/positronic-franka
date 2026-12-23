@@ -95,7 +95,8 @@ class Robot {
                  bool clip_joint_targets_self_collision = false,
                  std::optional<sk::ArmModel> arm_model = std::nullopt,
                  std::optional<sk::JointSpeedLimits> joint_speed_limits = std::nullopt,
-                 double reference_share = MAX_REFERENCE_SHARE)
+                 double reference_share = MAX_REFERENCE_SHARE,
+                 double joint_limit_margin = 0.0)
       : loop_watch_(control_link_timeout_(control_link_timeout_s)),
         control_link_lost_(control_link_lost_message_(control_link_timeout_s)),
         joint_speed_limits_([&joint_speed_limits] {
@@ -106,9 +107,11 @@ class Robot {
         robot_(connect_(ip, realtime_config)),
         relative_dynamics_factor_(std::clamp(relative_dynamics_factor, 0.0001, 1.0)),
         clip_joint_targets_self_collision_(clip_joint_targets_self_collision),
+        joint_limit_margin_(joint_limit_margin),
         arm_model_(arm_model ? std::move(*arm_model) : fr3_arm_model()),
         workspace_bounds_(std::move(workspace_bounds)),
-        guards_(make_loop_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_)),
+        guards_(make_loop_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_,
+                                 joint_limit_margin_)),
         guard_counts_(workspace_bounds_) {
     model_ = std::make_unique<franka::Model>(robot_->loadModel());
     // Force-apply: the equality guard in set_control_mode must not skip pushing k_theta when the
@@ -190,7 +193,7 @@ class Robot {
   void set_workspace_bounds(const std::optional<WorkspaceBounds>& bounds) {
     if (!at_rest_())
       throw std::runtime_error("workspace bounds change only at rest: a move is in flight or the arm moves");
-    LoopGuards guards = make_loop_guards(arm_model_, bounds, clip_joint_targets_self_collision_);
+    LoopGuards guards = make_loop_guards(arm_model_, bounds, clip_joint_targets_self_collision_, joint_limit_margin_);
     std::lock_guard<std::mutex> lk(guard_mutex_);
     workspace_bounds_ = bounds;
     guards_ = std::move(guards);
@@ -1040,10 +1043,14 @@ private:
   // The target that the guard lets through: the clip of the joint move from the reference at the sides of the box,
   // and at the self-collision floor when the self-collision clip is on.
   GuardedTarget guard_target_(const Vector7d& q_target) {
-    const std::shared_ptr<const sk::Guard> guard = guards_snapshot_().target;
-    if (!guard) return {q_target, {}, std::nullopt};
+    const ArmGuards guards = guards_snapshot_();
+    if (!guards.target) return {q_target, {}, std::nullopt};
     const Vector7d from = reference_now_();
-    const sk::ClipResult clip = guard->clip(from, q_target, {}, gripper_.to_commanded());
+    const sk::Opening opening = gripper_.to_commanded();
+    sk::ClipResult clip = guards.target->clip(from, q_target, {}, opening);
+    // A straight move stays between its ends. A slide leaves it, so a slide can pass the joint limit margin.
+    if (clip.slid && guards.slide->range_part(from, clip.q) < 1.0)
+      clip = guards.slide->clip(from, q_target, {}, opening);
     const Vector7d q = clip.q;
     if (q == q_target) return {q_target, {}, from};
     GuardedTarget out{q, clip.bound_sides, from};
@@ -1425,6 +1432,8 @@ private:
   double target_deadline_s_ = 0.0;
   // Clip each joint target at the self-collision floor as well as at the box.
   const bool clip_joint_targets_self_collision_;
+  // How far inside its limits a slide along a side keeps each joint, rad.
+  const double joint_limit_margin_;
   // The arm that the guards check: the model given at the start, or fr3_arm_model().
   const sk::ArmModel arm_model_;
   // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.

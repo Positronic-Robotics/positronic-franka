@@ -1289,6 +1289,74 @@ void a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits() 
   robot.stop();
 }
 
+constexpr double MARGIN = 0.05;
+
+Vector7d joints(double q1, double q2, double q3, double q4, double q5, double q6, double q7) {
+  Vector7d q;
+  q << q1, q2, q3, q4, q5, q6, q7;
+  return q;
+}
+
+double lowest(int joint) { return positronic_franka::FR3_JOINT_LOWER_LIMITS[static_cast<std::size_t>(joint)]; }
+
+// An arm that stands at `start` over a desk, with a joint limit margin for its slides.
+Robot make_robot_with_a_margin(const Vector7d& start, double margin = MARGIN) {
+  link().reset();
+  std::array<double, 7> q{};
+  Eigen::Map<Vector7d>(q.data()) = start;
+  link().place(q);
+  return Robot("fake", franka::RealtimeConfig::kIgnore, 1.0, InternalImpedance{}, TIMEOUT_S, a_desk(), true,
+               fr3_with_gripper(), std::nullopt, positronic_franka::MAX_REFERENCE_SHARE, margin);
+}
+
+GoalStatus end_of_move(Robot& robot, const Vector7d& target) {
+  robot.set_target_joints(target);
+  check(wait_until([&] { return robot.goal().status != GoalStatus::IN_FLIGHT; }, milliseconds(60000)), "the move ends");
+  return robot.goal().status;
+}
+
+// A move into the desk whose slide takes joint 4 to its lower limit. Its ends keep MARGIN to each limit.
+Vector7d over_the_desk(double joint_4) { return joints(-0.249, 0.649, -0.430, joint_4, 0.741, 2.013, 2.382); }
+Vector7d into_the_desk() { return joints(0.096, 0.064, -0.342, -2.682, 1.603, 2.224, 2.707); }
+
+void a_slide_along_the_desk_keeps_the_joint_limit_margin() {
+  for (const double margin : {0.0, MARGIN}) {
+    Robot robot = make_robot_with_a_margin(over_the_desk(-2.992), margin);
+    check(end_of_move(robot, into_the_desk()) == GoalStatus::BOUNDED, "the move into the desk does not end BOUNDED");
+    const auto st = robot.state();
+    check(st.guard.bindings == Bindings{{"desk", 1}}, "the slide is not one binding at the desk");
+    const double joint_4 = (*st.committed_target)(3);
+    if (margin > 0.0)
+      check(joint_4 == lowest(3) + margin, "the slide takes joint 4 to " + std::to_string(joint_4) + " rad");
+    else
+      check(joint_4 < lowest(3) + MARGIN - 0.02, "with no margin the slide keeps joint 4 away from its limit");
+    robot.stop();
+  }
+}
+
+void a_target_that_meets_no_side_is_not_cut_at_the_joint_limit_margin() {
+  const Vector7d at_the_margin = joints(0.3, -0.5, 0.0, lowest(3) + MARGIN, 0.0, 2.5, 0.8);
+  Vector7d past = at_the_margin, inside = at_the_margin;
+  past(3) = lowest(3) + 0.02;
+  inside(3) = lowest(3) + 0.3;
+  Robot robot = make_robot_with_a_margin(past);
+  // The hold of an arm that a hand left past the margin, the way out, the margin itself, and past it again.
+  for (const Vector7d& target : {past, inside, at_the_margin, past}) {
+    check(end_of_move(robot, target) == GoalStatus::REACHED, "a move that meets no side does not end REACHED");
+    check(*robot.state().committed_target == target, "the guard cuts a target at the joint limit margin");
+  }
+  check(robot.state().guard.bindings.empty(), "a target past the joint limit margin counts a binding");
+  robot.stop();
+}
+
+void a_slide_that_starts_past_the_joint_limit_margin_goes_no_farther_past_it() {
+  const Vector7d start = over_the_desk(lowest(3) + 0.03);
+  Robot robot = make_robot_with_a_margin(start);
+  check(end_of_move(robot, into_the_desk()) == GoalStatus::BOUNDED, "the move into the desk does not end BOUNDED");
+  check((*robot.state().committed_target)(3) == start(3), "the slide takes joint 4 farther past the margin");
+  robot.stop();
+}
+
 void a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move() {
   Robot robot = make_bounded_robot(a_desk());
   bool refused = false;
@@ -1857,6 +1925,11 @@ int main() {
        only_a_side_that_keeps_the_tool_more_than_1_mm_short_holds_the_ik},
       {"a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits",
        a_side_that_a_part_is_near_does_not_hold_a_pose_that_another_side_limits},
+      {"a_slide_along_the_desk_keeps_the_joint_limit_margin", a_slide_along_the_desk_keeps_the_joint_limit_margin},
+      {"a_target_that_meets_no_side_is_not_cut_at_the_joint_limit_margin",
+       a_target_that_meets_no_side_is_not_cut_at_the_joint_limit_margin},
+      {"a_slide_that_starts_past_the_joint_limit_margin_goes_no_farther_past_it",
+       a_slide_that_starts_past_the_joint_limit_margin_goes_no_farther_past_it},
       {"a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move",
        a_name_that_is_no_side_of_the_bounds_is_refused_and_starts_no_move},
       {"each_pose_that_the_ik_holds_to_keep_the_links_apart_counts_one_binding_at_self",
