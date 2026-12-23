@@ -9,13 +9,16 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "arm_guards.hpp"
 #include "fr3_with_gripper.hpp"
 #include "plan_check.hpp"
+#include "teleop_joint_targets.hpp"
 #include "trajectory_generator.hpp"
 #include "workspace_bounds.hpp"
 
@@ -298,13 +301,13 @@ void the_check_of_a_move_into_the_arm_ends_it_before_the_clearance() {
   const sk::Guard& self = positronic_franka::fr3_self_guard();
   const double tolerance = positronic_franka::fr3_guard_params().path_tolerance;
   check(least_above_the_clearance(self, start_q(), into_the_arm()) < -0.01, "the move does not go into the arm");
-  positronic_franka::LineCheck line;
-  line.start(self, start_q(), into_the_arm());
+  positronic_franka::LineCheck line(self);
+  line.start(start_q(), into_the_arm());
   check(line.within_checked(into_the_arm()) == start_q(), "an unchecked point is let through");
   bool found = false;
   int ticks = 0;
   while (!found && line.pending()) {
-    found = line.step(self, positronic_franka::PLAN_CHECK_SAMPLES);
+    found = line.step(positronic_franka::PLAN_CHECK_SAMPLES);
     ++ticks;
   }
   check(found && !line.pending(), "the move into the arm is not found");
@@ -330,12 +333,12 @@ void a_check_covers_the_openings_of_its_gripper_move_only() {
 
 void the_check_of_a_clear_move_reaches_its_target() {
   const sk::Guard& self = positronic_franka::fr3_self_guard();
-  positronic_franka::LineCheck line;
-  line.start(self, start_q(), leaning_forward());
-  while (line.pending()) check(!line.step(self, positronic_franka::PLAN_CHECK_SAMPLES), "a clear move is reported");
+  positronic_franka::LineCheck line(self);
+  line.start(start_q(), leaning_forward());
+  while (line.pending()) check(!line.step(positronic_franka::PLAN_CHECK_SAMPLES), "a clear move is reported");
   check(line.checked_point() == leaning_forward() && line.within_checked(leaning_forward()) == leaning_forward(),
         "the checked move does not reach its target");
-  check(positronic_franka::LineCheck{}.within_checked(leaning_forward()) == leaning_forward(),
+  check(positronic_franka::LineCheck(self).within_checked(leaning_forward()) == leaning_forward(),
         "with no check, a point is moved");
 }
 
@@ -343,16 +346,157 @@ void the_check_of_a_clear_move_reaches_its_target() {
 // a step that keeps the pair where it is is clear.
 void a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear() {
   const sk::Guard& self = positronic_franka::fr3_self_guard();
-  positronic_franka::LineCheck line;
-  line.start(self, start_q(), into_the_arm());
-  while (line.pending() && !line.step(self, positronic_franka::PLAN_CHECK_SAMPLES)) {
+  positronic_franka::LineCheck line(self);
+  line.start(start_q(), into_the_arm());
+  while (line.pending() && !line.step(positronic_franka::PLAN_CHECK_SAMPLES)) {
   }
   const Vector7d near = line.checked_point();
   const Vector7d past = near + 0.05 * (into_the_arm() - start_q());
-  check(!line.clear_step(self, near, past), "a step into the arm is clear");
-  check(line.clear_step(self, past, near), "a step out of the arm is not clear");
-  check(line.clear_step(self, past, past), "a hold past the clearance is not clear");
+  check(!line.clear_step(near, past), "a step into the arm is clear");
+  check(line.clear_step(past, near), "a step out of the arm is not clear");
+  check(line.clear_step(past, past), "a hold past the clearance is not clear");
   check(!line.pending() && line.within_checked(into_the_arm()) == into_the_arm(), "the check of the move goes on");
+}
+
+// Plays moves on one LineCheck, and compares each answer with that of a guard with sides and bodies that reads every
+// self pair at every point.
+class EachPointRead {
+ public:
+  // The least clearance of a self pair above its limit at `q`.
+  double least_above(const Vector7d& q) const {
+    const std::vector<double> clearances = clearances_at(q);
+    double least = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < pairs(); ++k) least = std::min(least, clearances[k] - guard_.self_pair_limit(k));
+    return least;
+  }
+
+  bool step(const Vector7d& from, const Vector7d& to) {
+    const bool clear = !below_a_floor(clearances_at(from), to);
+    check(line_.clear_step(from, to) == clear, "a step is " + std::string(clear ? "not " : "") + "clear");
+    refused += !clear;
+    count(from);
+    return clear;
+  }
+
+  // The check of the move for at most `ticks` ticks.
+  void move(const Vector7d& from, const Vector7d& to, int ticks) {
+    line_.start(from, to);
+    const std::vector<double> start = clearances_at(from);
+    const double change = guard_.self_rate_bounds().dot((to - from).cwiseAbs());
+    const int points = std::max(guard_.params().least_samples,
+                                static_cast<int>(std::ceil(change / (2 * guard_.params().path_tolerance))));
+    const auto point = [&](int i) { return i >= points ? to : Vector7d(from + (to - from) * i / points); };
+    count(from);
+    int checked = 0;
+    for (int tick = 0; tick < ticks && checked < points; ++tick) {
+      bool found = false;
+      for (int i = 0; i < positronic_franka::PLAN_CHECK_SAMPLES && checked < points && !found; ++i) {
+        found = below_a_floor(start, point(checked + 1));
+        checked += !found;
+      }
+      check(line_.step(positronic_franka::PLAN_CHECK_SAMPLES) == found, "a tick finds another answer");
+      check(line_.checked_point() == point(checked), "the move is checked to another point");
+      check(line_.pending() == (!found && checked < points), "the check ends at another point");
+      ended += found;
+      if (found) return;
+    }
+  }
+
+  // The moves that end before a pass, the steps that are not clear, and the moves and steps from a pose less than 2 mm
+  // above a limit, or below one.
+  int ended = 0, refused = 0, near_above = 0, below = 0;
+
+ private:
+  static sk::ArmModel model() {
+    sk::ArmModel model = fr3_with_gripper_self_pairs();
+    model.bodies = fr3_with_gripper().bodies;
+    return model;
+  }
+  int pairs() const { return static_cast<int>(guard_.model().self.pairs.size()); }
+  std::vector<double> clearances_at(const Vector7d& q) const { return guard_.check_values(q); }
+  bool below_a_floor(const std::vector<double>& start, const Vector7d& q) const {
+    const std::vector<double> clearances = clearances_at(q);
+    for (int k = 0; k < pairs(); ++k)
+      if (clearances[k] < std::min(guard_.self_pair_limit(k), start[k])) return true;
+    return false;
+  }
+  void count(const Vector7d& from) {
+    const double least = least_above(from);
+    near_above += least >= 0.0 && least < 0.002;
+    below += least < 0.0;
+  }
+
+  const sk::Guard guard_{model(), a_front_wall(0.5).sides(), positronic_franka::fr3_guard_params()};
+  positronic_franka::LineCheck line_{positronic_franka::self_guard(model(), true)};
+};
+
+class RandomPoses {
+ public:
+  Vector7d pose() {
+    const sk::Chain chain = positronic_franka::fr3_chain();
+    return chain.lower_limits() + (0.5 * (direction() + Vector7d::Ones())).cwiseProduct(
+                                      Vector7d(chain.upper_limits() - chain.lower_limits()));
+  }
+  // Each joint from -1 to 1.
+  Vector7d direction() {
+    return Vector7d::NullaryExpr([this] { return std::uniform_real_distribution<double>(-1.0, 1.0)(random_); });
+  }
+
+ private:
+  std::mt19937 random_{1};
+};
+
+// A slide goes on from `from` to `to` with small steps off the line, and each step starts the check of the rest again.
+void compare_a_slide(EachPointRead& compared, RandomPoses& random, Vector7d from, const Vector7d& to, int steps) {
+  for (int i = 0; i < steps; ++i) {
+    const Vector7d slid = from + 0.002 * (random.direction() + (to - from).normalized());
+    if (compared.step(from, slid)) from = slid;
+    compared.move(from, to, 1);
+  }
+}
+
+void on_a_recorded_stream_the_line_check_answers_as_a_check_that_reads_each_point() {
+  EachPointRead compared;
+  RandomPoses random;
+  const std::vector<TimedTarget> targets = teleop_joint_targets();
+  for (std::size_t i = 20; i < targets.size(); i += 20) {
+    compared.move(targets[i - 20].q, targets[i].q, 1000);
+    compare_a_slide(compared, random, targets[i - 20].q, targets[i].q, 10);
+  }
+}
+
+void on_random_moves_the_line_check_answers_as_a_check_that_reads_each_point() {
+  EachPointRead compared;
+  RandomPoses random;
+  for (int i = 0; i < 300; ++i) {
+    const Vector7d from = random.pose(), to = random.pose();
+    compared.move(from, to, 1000);
+    compare_a_slide(compared, random, from, to, 10);
+  }
+  check(compared.ended > 30 && compared.refused > 30, "too few moves bring two links too close");
+}
+
+// Each slide starts less than 1 mm above or below the limit of a pair, and goes further into the arm or out of it.
+void near_the_clearance_limit_the_line_check_answers_as_a_check_that_reads_each_point() {
+  EachPointRead compared;
+  RandomPoses random;
+  for (int slides = 0; slides < 100;) {
+    Vector7d above = random.pose(), below = random.pose();
+    if (!(compared.least_above(above) > 0.0 && compared.least_above(below) < 0.0)) continue;
+    const Vector7d out = above, into = below;
+    while (compared.least_above(above) - compared.least_above(below) > 0.001) {
+      const Vector7d middle = 0.5 * (above + below);
+      (compared.least_above(middle) > 0.0 ? above : below) = middle;
+    }
+    for (const Vector7d& from : {above, below})
+      for (const Vector7d& to : {into, out}) {
+        compared.move(from, to, 1000);
+        compare_a_slide(compared, random, from, to, 10);
+        ++slides;
+      }
+  }
+  check(compared.near_above > 300 && compared.below > 300, "too few moves start near the limit, on each side of it");
+  check(compared.ended > 30 && compared.refused > 100, "too few moves bring two links too close");
 }
 
 // The normal of a wall that the plan of retarget_near_a_wall() comes near.
@@ -532,10 +676,10 @@ void a_move_that_keeps_a_gripper_pair_above_the_gripper_clearance_passes() {
   check(traj.set_target(fold), "the plan is refused");
   const std::optional<FoundPass> pass = first_pass(guard, traj);
   check(!pass, "the plan check stops the move at " + (pass ? pass->side : std::string()));
-  positronic_franka::LineCheck line;
-  line.start(guard, home, fold);
+  positronic_franka::LineCheck line(guard);
+  line.start(home, fold);
   bool found = false;
-  while (!found && line.pending()) found = line.step(guard, positronic_franka::PLAN_CHECK_SAMPLES);
+  while (!found && line.pending()) found = line.step(positronic_franka::PLAN_CHECK_SAMPLES);
   check(!found, "the line check stops the move");
 }
 
@@ -637,6 +781,12 @@ int main() {
       {"the_check_of_a_clear_move_reaches_its_target", the_check_of_a_clear_move_reaches_its_target},
       {"a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear",
        a_step_that_brings_two_links_closer_than_the_clearance_is_not_clear},
+      {"on_a_recorded_stream_the_line_check_answers_as_a_check_that_reads_each_point",
+       on_a_recorded_stream_the_line_check_answers_as_a_check_that_reads_each_point},
+      {"on_random_moves_the_line_check_answers_as_a_check_that_reads_each_point",
+       on_random_moves_the_line_check_answers_as_a_check_that_reads_each_point},
+      {"near_the_clearance_limit_the_line_check_answers_as_a_check_that_reads_each_point",
+       near_the_clearance_limit_the_line_check_answers_as_a_check_that_reads_each_point},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

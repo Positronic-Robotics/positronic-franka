@@ -662,8 +662,7 @@ private:
     sk::RateStep step(7);
     const Vector7d at_rest = Vector7d::Zero();
     LoopGuard guard;
-    LineCheck line_check;
-    warm_line_check_(guard, line_check);
+    LineCheck line_check(self_guard(arm_model_, clip_joint_targets_self_collision_));
     std::string thread_error;
     try {
       robot_->control(
@@ -723,10 +722,8 @@ private:
           }
           // The guard checked the move from where the reference was then, to the target before the band clamp. Check
           // the self pairs of the move from where the reference is now, to the target in force.
-          if (guard.target && !guard.target->model().self.pairs.empty() &&
-              (band_clamped || (checked_from && *checked_from != ref)))
-            line_check.start(*guard.target, ref, target);
-          if (guard.target && line_check.pending() && line_check.step(*guard.target, PLAN_CHECK_SAMPLES)) {
+          if (band_clamped || (checked_from && *checked_from != ref)) line_check.start(ref, target);
+          if (line_check.step(PLAN_CHECK_SAMPLES)) {
             const Vector7d stop = line_check.checked_point();
             end_the_move_short_(target_goal, target, stop, SELF_COLLISION_KEY, guard.version);
             target = stop;
@@ -1132,16 +1129,6 @@ private:
     return clamped;
   }
 
-  // Gives `guard` the guards of the torque loop, and sizes the storage of `line_check` for its self pairs, before the
-  // loop starts. A guard that the loop takes later sizes the check on its first start.
-  void warm_line_check_(LoopGuard& guard, LineCheck& line_check) {
-    refresh_loop_guard_(guard, &LoopGuards::torque);
-    if (!guard.target || guard.target->model().self.pairs.empty()) return;
-    const Vector7d middle = 0.5 * (arm_model_.chain.lower_limits() + arm_model_.chain.upper_limits());
-    line_check.start(*guard.target, middle, middle);
-    line_check.clear();
-  }
-
   // One tick of the position loop on a plan to `target` that the guard checks. Near the box the velocity scale steps,
   // and a step plans again, so the check starts on the new plan. It also starts again when the gripper may go to an
   // opening that it does not read. Then the check goes on. The loop brakes at a point of
@@ -1279,10 +1266,8 @@ private:
       slide_inside_the_margin_(guard, ref, next, Kp);
     Vector7d slid = slide_within_limits_(guard, limiter, gains, st, ref, dt);
     // The slide leaves the line to the target, so the self pairs of the line from its end are not checked.
-    if (!guard.target->model().self.pairs.empty()) {
-      if (!line_check.clear_step(*guard.target, ref, slid)) slid = guard.pressed.on_line;
-      line_check.start(*guard.target, slid, target);
-    }
+    if (!line_check.clear_step(ref, slid)) slid = guard.pressed.on_line;
+    line_check.start(slid, target);
     return slid;
   }
 

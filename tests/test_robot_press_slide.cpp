@@ -386,11 +386,15 @@ double nearest_to_a_bar(const Bar& bar, const Eigen::Vector3d& target, bool ramp
   bench.aim(target, 1);
   check(*bench.robot().state().committed_target == hand_moved_by(setup.start, target), "the clip cuts the target");
   double nearest = 1.0;
+  const std::uint64_t before = heap_allocations.load();
   for (int i = 0; i < 4000; ++i) {
     bench.run(1);
+    const NotCounted caller;
     const Eigen::Vector3d off = pad_at(bench.robot().state().q_d) - middle;
     nearest = std::min(nearest, off.cross(bar.axis).norm() - BAR_RADIUS);
   }
+  const std::uint64_t made = heap_allocations.load() - before;
+  check(made == 0, "the slide beside the bar makes " + std::to_string(made) + " allocations");
   check(bench.robot().state().guard.pressed_ticks.at("desk") > 100, "the cap does not act");
   return nearest;
 }
