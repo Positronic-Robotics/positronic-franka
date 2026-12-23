@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.24] - 2026-12-23
+
 ### Changed
 - With the self-collision clip, the check of the self pairs in the torque loop skips a point when the last pose that it
   read proves each pair above its clearance, and no longer computes the distances to the sides, which it did not use. It
