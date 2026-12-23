@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "control_thread_heap.hpp"
+#include "joint_margin.hpp"
 #include "robot.hpp"
 #include "soft_arm.hpp"
 
@@ -115,12 +116,16 @@ struct Setup {
   // The opening that the caller reports in each tick, of a finger that is WIDE to +y of the pads when closed, and
   // FINGER_TRAVEL more when open.
   std::optional<double> opening;
+  double joint_limit_margin = 0.0;
 };
 
 // The robot with a soft arm at rest over real surfaces at its sides, its control loop ticking by hand.
 class Bench {
  public:
-  explicit Bench(const Setup& setup) : setup_(setup), arm_(setup.pads) {
+  explicit Bench(const Setup& setup)
+      : setup_(setup),
+        arm_(setup.pads),
+        range_(positronic_franka::fr3_arm_model().chain, setup.joint_limit_margin, setup.start) {
     for (const Side& side : setup.sides)
       arm_.put({side.n, -side.d + setup.surface_over, 2e4, setup.friction});
     link().reset();
@@ -153,7 +158,7 @@ class Bench {
     }
     const WorkspaceBounds bounds(setup.sides, Eigen::Matrix4d::Identity(), TOUCH_SPEED, setup.cap);
     robot_.emplace("fake", franka::RealtimeConfig::kIgnore, 1.0, setup.gains, 60.0, bounds, setup.clip_self_collision,
-                   model);
+                   model, std::nullopt, positronic_franka::MAX_REFERENCE_SHARE, setup.joint_limit_margin);
     robot_->set_target_joints(setup.start);
     for (int i = 0; i < 5000 && !(robot_->state().time > 0.0); ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -182,17 +187,15 @@ class Bench {
       fastest_tool = std::max(fastest_tool, (pad_at(ref, FLANGE) - pad_at(last_ref_, FLANGE)).norm() / MM);
       last_ref_ = ref;
       for (const auto& row : box_->distances(ref).planes) deepest = std::max(deepest, row.floor - row.distance);
-      const auto& chain = box_->model().chain;
-      past_range = std::max(past_range, (ref - chain.upper_limits()).maxCoeff());
-      past_range = std::max(past_range, (chain.lower_limits() - ref).maxCoeff());
+      past_range = std::max(past_range, (ref - range_.highest).cwiseMax(range_.lowest - ref).maxCoeff());
     }
   }
-  // Moves the target to `offset` from the start, and lets the loop tick.
+  // Moves the target to `offset` from the start, with each joint in its range, and lets the loop tick.
   void aim(const Eigen::Vector3d& offset, int ticks) {
     {
       const NotCounted caller;
       report_opening();
-      robot_->set_target_joints(hand_moved_by(setup_.start, offset));
+      robot_->set_target_joints(hand_moved_by(setup_.start, offset).cwiseMax(range_.lowest).cwiseMin(range_.highest));
     }
     run(ticks);
   }
@@ -203,7 +206,7 @@ class Bench {
   }
 
   // Of the reference since the start: the fastest joint, rad/s, the fastest flange, m/s, the deepest pass of a part
-  // past its floor, m, and the farthest pass of a joint past its range, rad.
+  // past its floor, m, and the farthest pass of a joint past its range with the joint limit margin, rad.
   double fastest_joint = 0.0, fastest_tool = 0.0, deepest = 0.0, past_range = 0.0;
 
  private:
@@ -213,6 +216,7 @@ class Bench {
 
   Setup setup_;
   SoftArm arm_;
+  positronic_franka::MarginRange range_;
   std::optional<Robot> robot_;
   std::optional<shared_kinematics::Guard> box_;
   Vector7d last_ref_;
@@ -415,6 +419,31 @@ void a_slide_toward_a_joint_limit_stays_in_the_joint_range() {
   check(bench.past_range <= 1e-12, "a joint goes " + std::to_string(bench.past_range) + " rad past its range");
 }
 
+// The start is inside the margin of 0.02 rad, and past the margin of 0.05 rad.
+void a_slide_keeps_the_joint_limit_margin() {
+  for (const double margin : {0.02, 0.05}) {
+    Setup setup = a_stretched_arm(SoftwareImpedance{});
+    setup.joint_limit_margin = margin;
+    Bench bench(setup);
+    const std::uint64_t before = heap_allocations.load();
+    bench.aim({0.0, 0.0, -0.01 - DEEP}, 3000);
+    bench.aim({-0.05, 0.4, -0.01}, 3000);
+    const std::uint64_t made = heap_allocations.load() - before;
+    check(made == 0, "the slide makes " + std::to_string(made) + " allocations");
+    check(bench.robot().state().guard.pressed_ticks.at("desk") > 100, "the cap does not act");
+    check(bench.past_range <= 1e-12, "a joint goes " + std::to_string(bench.past_range) + " rad past its margin of " +
+                                         std::to_string(margin) + " rad");
+    check(bench.pad().y() > 0.1, "the pad slides only to " + std::to_string(bench.pad().y() / MM) + " mm");
+    // Up, with joint 4 away from its limit.
+    Vector7d back = bench.robot().state().q_d;
+    back(1) -= 0.3;
+    back(3) -= 0.2;
+    bench.robot().set_target_joints(back);
+    bench.run(3000);
+    check(bench.robot().state().q_d == back, "the arm does not come back from the margin");
+  }
+}
+
 void a_slide_keeps_the_tool_point_speed_cap() {
   Setup setup;
   setup.gains = soft_gains(0.05);
@@ -515,6 +544,7 @@ int main() {
       {"after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance",
        after_a_slide_the_way_to_the_target_keeps_the_self_collision_clearance},
       {"a_slide_toward_a_joint_limit_stays_in_the_joint_range", a_slide_toward_a_joint_limit_stays_in_the_joint_range},
+      {"a_slide_keeps_the_joint_limit_margin", a_slide_keeps_the_joint_limit_margin},
       {"a_slide_keeps_the_tool_point_speed_cap", a_slide_keeps_the_tool_point_speed_cap},
       {"where_the_cap_starts_and_stops_the_slide_does_not_jump",
        where_the_cap_starts_and_stops_the_slide_does_not_jump},

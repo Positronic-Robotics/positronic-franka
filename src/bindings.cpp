@@ -338,7 +338,8 @@ PYBIND11_MODULE(_franka, m) {
            "joint_speed_limits. reference_share: above 0 and at most 0.8, the default. "
            "joint_limit_margin: a joint target that slides along a side of the box keeps each joint this far, rad, "
            "inside its limits, or where the move starts when that is past the margin. The target itself is not cut "
-           "at the margin. 0, the default, lets a slide go to the limits")
+           "at the margin. The moves of the press caps keep the margin too, but a press of the position loop that "
+           "comes off in no other way takes a joint past it. 0, the default, lets a slide go to the limits")
       .def("set_workspace_bounds", &positronic_franka::Robot::set_workspace_bounds, py::arg("bounds"),
            "Set the WorkspaceBounds, or None for no bounds, and start a new guard report in the state. Only at "
            "rest: raises RuntimeError while a move is in flight or the arm moves")
