@@ -312,6 +312,15 @@ jobs:
             tests/test_robot_press_slide.cpp *.o -o test_robot_press_slide
           ./test_robot_press_slide
 
+      # With no joint_limit_margin the arm moves as 0.12.22 moved it, on recorded and random targets.
+      - name: Run the tests against the moves of 0.12.22
+        run: |
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I src -I shared-kinematics/include \
+            -I shared-kinematics/tests -I external/ruckig/include \
+            -isystem /usr/include/eigen3 \
+            tests/test_robot_moves_of_0_12_22.cpp *.o -o test_robot_moves_of_0_12_22
+          ./test_robot_moves_of_0_12_22
+
       # The fake arm holds its command as a spring, and presses on a desk.
       - name: Run the robot position press tests
         run: |

@@ -97,7 +97,7 @@ class Robot {
                  std::optional<sk::ArmModel> arm_model = std::nullopt,
                  std::optional<sk::JointSpeedLimits> joint_speed_limits = std::nullopt,
                  double reference_share = MAX_REFERENCE_SHARE,
-                 double joint_limit_margin = 0.0)
+                 std::optional<double> joint_limit_margin = std::nullopt)
       : loop_watch_(control_link_timeout_(control_link_timeout_s)),
         control_link_lost_(control_link_lost_message_(control_link_timeout_s)),
         joint_speed_limits_([&joint_speed_limits] {
@@ -112,7 +112,7 @@ class Robot {
         arm_model_(arm_model ? std::move(*arm_model) : fr3_arm_model()),
         workspace_bounds_(std::move(workspace_bounds)),
         guards_(make_loop_guards(arm_model_, workspace_bounds_, clip_joint_targets_self_collision_,
-                                 joint_limit_margin_)),
+                                 kept_margin_())),
         guard_counts_(workspace_bounds_) {
     model_ = std::make_unique<franka::Model>(robot_->loadModel());
     // Force-apply: the equality guard in set_control_mode must not skip pushing k_theta when the
@@ -194,7 +194,7 @@ class Robot {
   void set_workspace_bounds(const std::optional<WorkspaceBounds>& bounds) {
     if (!at_rest_())
       throw std::runtime_error("workspace bounds change only at rest: a move is in flight or the arm moves");
-    LoopGuards guards = make_loop_guards(arm_model_, bounds, clip_joint_targets_self_collision_, joint_limit_margin_);
+    LoopGuards guards = make_loop_guards(arm_model_, bounds, clip_joint_targets_self_collision_, kept_margin_());
     std::lock_guard<std::mutex> lk(guard_mutex_);
     workspace_bounds_ = bounds;
     guards_ = std::move(guards);
@@ -520,7 +520,7 @@ private:
          stopping = false,
          guard = LoopGuard{},
          plan_check = PlanCheck{},
-         press_limit = PlanPressLimit(mode.k_theta, joint_limit_margin_),
+         press_limit = PlanPressLimit(mode.k_theta, kept_margin_()),
          slowed_by = std::optional<std::string_view>{},
          checked_goal = std::uint64_t{0},  // the goal of checked_target, also after it settles
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
@@ -748,14 +748,10 @@ private:
           const Matrix7d Kp = J.transpose() * gains.Kx.asDiagonal() * J + Matrix7d(gains.Kq.asDiagonal());
           next_ref = line_check.within_checked(next_ref);
           if (guard.box && cap_the_press_(guard, q, ref, next_ref, Kp)) {
-            if (passes_margin(arm_model_.chain, joint_limit_margin_, ref, guard.pressed.q))
-              slide_inside_the_margin_(guard, ref, next_ref, Kp);
-            next_ref = slide_within_limits_(guard, *limiter, gains, st, ref, period.toSec());
-            // The slide leaves the line to the target, so the self pairs of the line from its end are not checked.
-            if (!guard.target->model().self.pairs.empty()) {
-              if (!line_check.clear_step(*guard.target, ref, next_ref)) next_ref = guard.pressed.on_line;
-              line_check.start(*guard.target, next_ref, target);
-            }
+            next_ref = joint_limit_margin_
+                           ? slide_at_the_cap_(guard, *limiter, gains, st, ref, next_ref, target, Kp, line_check,
+                                               period.toSec())
+                           : Vector7d(guard.pressed.on_line);
           }
           ref = next_ref;
 
@@ -1272,11 +1268,29 @@ private:
     return guard.pressed.contact.has_value();
   }
 
+  // How far inside its limits a joint stays, rad. A caller that gives no joint_limit_margin gets the whole range.
+  double kept_margin_() const { return joint_limit_margin_.value_or(0.0); }
+
+  // The reference after the slide of cap_the_press_ for the step from `ref` to `next`, on the way to `target`.
+  Vector7d slide_at_the_cap_(LoopGuard& guard, const sk::RateLimiter& limiter, const TorqueGains& gains,
+                             const franka::RobotState& st, const Vector7d& ref, const Vector7d& next,
+                             const Vector7d& target, const Matrix7d& Kp, LineCheck& line_check, double dt) {
+    if (passes_margin(arm_model_.chain, kept_margin_(), ref, guard.pressed.q))
+      slide_inside_the_margin_(guard, ref, next, Kp);
+    Vector7d slid = slide_within_limits_(guard, limiter, gains, st, ref, dt);
+    // The slide leaves the line to the target, so the self pairs of the line from its end are not checked.
+    if (!guard.target->model().self.pairs.empty()) {
+      if (!line_check.clear_step(*guard.target, ref, slid)) slid = guard.pressed.on_line;
+      line_check.start(*guard.target, slid, target);
+    }
+    return slid;
+  }
+
   // The slide of cap_the_press_ for the step from `ref` to `next`, with each joint that it takes past the joint limit
   // margin held at `ref`. The other joints slide so that no pad goes deeper. Changes guard.pads_past.
   void slide_inside_the_margin_(LoopGuard& guard, const Vector7d& ref, Vector7d next, Matrix7d Kp) {
     constexpr double NO_PRESS = 1e-9;  // N
-    const MarginRange range(arm_model_.chain, joint_limit_margin_, ref);
+    const MarginRange range(arm_model_.chain, kept_margin_(), ref);
     const Vector7d on_line = guard.pressed.on_line;
     for (int pass = 0; pass < 7 && !range.holds(guard.pressed.q); ++pass) {
       for (int j = 0; j < 7; ++j) {
@@ -1457,7 +1471,8 @@ private:
   // Clip each joint target at the self-collision floor as well as at the box.
   const bool clip_joint_targets_self_collision_;
   // How far inside its limits a slide along a side keeps each joint, rad.
-  const double joint_limit_margin_;
+  // None: the caller says nothing of its joint range, so the torque loop stops at the press cap and does not slide.
+  const std::optional<double> joint_limit_margin_;
   // The arm that the guards check: the model given at the start, or fr3_arm_model().
   const sk::ArmModel arm_model_;
   // What the caller reports of the gripper, for the hulls of arm_model_ that move with it.
