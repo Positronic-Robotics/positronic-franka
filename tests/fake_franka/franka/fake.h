@@ -5,6 +5,8 @@
 // The model serves a constant Jacobian by default, and the FR3 flange kinematics when a test asks for them.
 // A joint position call that starts while the joints move ends with the reflex that the robot reports for it.
 // A test can end a running control call with a reflex, as a ControlException with the record of its last ticks.
+// A test can put a desk under the tip of the gripper: the arm then holds a joint position command as a spring, and the
+// external wrench reads the force on the desk.
 // The Robot constructor raises the calling thread to the top SCHED_FIFO priority where the process may, as libfranka
 // 0.21 does with kIgnore. The robot model holds the joint speed curve of the shared kinematics FR3 table by default.
 
@@ -16,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -76,6 +79,7 @@ struct RobotState {
   std::array<double, 16> O_T_EE{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::array<double, 16> F_T_EE{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::array<double, 6> K_F_ext_hat_K{};
+  std::array<double, 6> O_F_ext_hat_K{};
   Duration time;
   double control_command_success_rate = 0.0;
   Errors current_errors;
@@ -201,6 +205,20 @@ constexpr const char* LOST_READ = "libfranka: UDP receive: Timeout";
 // The ticks that libfranka keeps in the record of a ControlException, at its default log size.
 constexpr std::size_t RECORD_TICKS = 50;
 
+// A desk under the tip, a point on the flange z axis. The arm holds the tip with its joint stiffness, a mass and a
+// damping ratio, so a tip that meets the desk presses on it as an arm on its joint springs does.
+struct Desk {
+  double height = 0.0;            // m, in the base frame
+  double stiffness = 1e5;         // N/m, of the desk and the fingers together
+  double reading_offset = 0.0;    // N, added to the press that the wrench reads
+  std::size_t reading_delay = 0;  // ticks
+  enum class Reading { kForce, kAllZero, kNan, kInfinite } reading = Reading::kForce;
+  static constexpr double TIP = 0.155;         // m, from the flange
+  static constexpr double ARM_MASS = 4.0;      // kg
+  static constexpr double ARM_DAMPING = 0.7;   // of critical
+  static constexpr double DESK_DAMPING = 0.1;  // of critical
+};
+
 // The one link every fake Robot uses. A test pauses it to stand for a control call stuck in libfranka.
 class Link {
  public:
@@ -208,6 +226,8 @@ class Link {
     std::lock_guard<std::mutex> lk(mutex_);
     kinematics_setting().store(Kinematics::kConstant);
     state_ = RobotState{};
+    desk_.reset();
+    desk_forces_.fill(0.0);
     paused_ = false;
     drift_ = {};
     reads_before_failure_.reset();
@@ -249,6 +269,27 @@ class Link {
     state_.q = state_.q_d = q;
     state_.dq = {};
     follow_kinematics_();
+  }
+  // From now on `desk` stands under the arm, until the next reset. Another call moves the desk, as closing fingers move
+  // the tip.
+  void put_desk(const Desk& desk) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!desk_) {
+      tip_height_ = tip_target_ = tip_(state_.q).height;
+      tip_speed_ = 0.0;
+    }
+    desk_ = desk;
+    read_desk_();
+  }
+  // The stiffness, Nm/rad, with which the arm over a desk holds a joint position command.
+  void set_joint_stiffness(const std::array<double, 7>& stiffness) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    joint_stiffness_ = stiffness;
+  }
+  // The force of the tip on the desk now, N.
+  double desk_force() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return desk_forces_[0];
   }
   // From now on `arm` moves the joints of the state by the torques of each tick, until the next reset. With none, the
   // joints of a torque call stand still.
@@ -490,6 +531,11 @@ class Link {
         link_.in_control_ = false;
         link_.in_callback_ = false;
         if (link_.state_.robot_mode == RobotMode::kMove) link_.state_.robot_mode = RobotMode::kIdle;
+        // Between two control calls the controller of the control box holds the arm at rest.
+        if (link_.desk_) {
+          link_.state_.dq.fill(0.0);
+          link_.tip_speed_ = 0.0;
+        }
       }
       link_.cv_.notify_all();
     }
@@ -498,7 +544,64 @@ class Link {
     Link& link_;
   };
 
+  struct Tip {
+    double height;
+    Eigen::Matrix<double, 7, 1> gradient;  // of the height, in the joints
+  };
+  static Tip tip_(const std::array<double, 7>& q) {
+    const Fr3Flange flange = fr3_flange(q);
+    const Eigen::Map<const Eigen::Matrix4d> T(flange.pose.data());
+    const Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(flange.zero_jacobian.data());
+    const Eigen::Vector3d r = Desk::TIP * T.block<3, 1>(0, 2);
+    Tip out{T(2, 3) + r.z(), {}};
+    for (int j = 0; j < 7; ++j) out.gradient(j) = J(2, j) + J.block<3, 1>(3, j).cross(r).z();
+    return out;
+  }
+  // One tick of the arm on its joint springs, with its tip over the desk.
+  void apply_on_desk_(const JointPositions& cmd) {
+    constexpr int kSteps = 20;
+    constexpr double kDt = 1e-3 / kSteps;
+    const Tip commanded = tip_(cmd.q);
+    const Eigen::Matrix<double, 7, 1> bend =
+        commanded.gradient.cwiseQuotient(Eigen::Map<const Eigen::Matrix<double, 7, 1>>(joint_stiffness_.data()));
+    const double compliance = commanded.gradient.dot(bend);
+    const double damping = 2.0 * Desk::ARM_DAMPING * std::sqrt(Desk::ARM_MASS / compliance);
+    const double desk_damping = 2.0 * Desk::DESK_DAMPING * std::sqrt(Desk::ARM_MASS * desk_->stiffness);
+    const double target_speed = (commanded.height - tip_target_) / 1e-3;
+    double force = 0.0;
+    for (int i = 0; i < kSteps; ++i) {
+      tip_target_ += target_speed * kDt;
+      const double depth = desk_->height - tip_height_;
+      force = depth > 0.0 ? std::max(0.0, desk_->stiffness * depth - desk_damping * tip_speed_) : 0.0;
+      tip_speed_ += kDt / Desk::ARM_MASS *
+                    ((tip_target_ - tip_height_) / compliance + damping * (target_speed - tip_speed_) + force);
+      tip_height_ += kDt * tip_speed_;
+    }
+    for (int j = 0; j < 7; ++j) {
+      const double q = cmd.q[j] + bend(j) / compliance * (tip_height_ - commanded.height);
+      state_.dq[j] = (q - state_.q[j]) / 1e-3;
+      state_.q[j] = q;
+    }
+    state_.q_d = cmd.q;
+    std::rotate(desk_forces_.rbegin(), desk_forces_.rbegin() + 1, desk_forces_.rend());
+    desk_forces_[0] = force;
+    read_desk_();
+  }
+  // The wrench of the robot on the desk: a press is down. A small side force keeps a free tip from an all-zero wrench.
+  void read_desk_() {
+    const double press = desk_forces_[std::min(desk_->reading_delay, desk_forces_.size() - 1)] + desk_->reading_offset;
+    state_.O_F_ext_hat_K = {0.1, 0.0, -press, 0.0, 0.0, 0.0};
+    if (desk_->reading == Desk::Reading::kAllZero) state_.O_F_ext_hat_K.fill(0.0);
+    if (desk_->reading == Desk::Reading::kNan) state_.O_F_ext_hat_K.fill(std::nan(""));
+    if (desk_->reading == Desk::Reading::kInfinite) state_.O_F_ext_hat_K.fill(std::numeric_limits<double>::infinity());
+  }
+
   void apply_(const JointPositions& cmd) {
+    if (desk_) {
+      apply_on_desk_(cmd);
+      follow_kinematics_();
+      return;
+    }
     for (size_t i = 0; i < 7; ++i) {
       state_.dq[i] = (cmd.q[i] - state_.q[i]) / 1e-3;
       state_.q[i] = state_.q_d[i] = cmd.q[i];
@@ -547,6 +650,13 @@ class Link {
   std::mutex mutex_;
   std::condition_variable cv_;
   RobotState state_;
+  std::optional<Desk> desk_;
+  // The force of the last ticks, newest first.
+  std::array<double, 64> desk_forces_{};
+  std::array<double, 7> joint_stiffness_{};
+  double tip_height_ = 0.0;
+  double tip_target_ = 0.0;
+  double tip_speed_ = 0.0;
   bool paused_ = false;
   std::array<double, 7> drift_{};
   std::optional<int> reads_before_failure_;
@@ -595,7 +705,7 @@ class Robot {
   void control(std::function<Torques(const RobotState&, Duration)> callback, bool, double) {
     fake::link().run<Torques>(callback);
   }
-  void setJointImpedance(const std::array<double, 7>&) {}
+  void setJointImpedance(const std::array<double, 7>& stiffness) { fake::link().set_joint_stiffness(stiffness); }
   void automaticErrorRecovery() { fake::link().recover(); }
   void setCollisionBehavior(const std::array<double, 7>&, const std::array<double, 7>&, const std::array<double, 7>&,
                             const std::array<double, 7>&, const std::array<double, 6>&, const std::array<double, 6>&,

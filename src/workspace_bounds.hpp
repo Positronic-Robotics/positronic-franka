@@ -39,14 +39,20 @@ constexpr double DEFAULT_PRESS_CAP = 10.0;
 
 // The sides of the workspace box, the pose of the arm base in the rig frame, the touch speed: the most speed, m/s, at
 // which a pad that may pass a side meets it, and the press cap: the most force, N, with which the torque loop presses a
-// pad past a side. The sides are kept in the order of their names, so the hash does not depend on the order in which
-// the caller gives them.
+// pad past a side. The position press cap is that force in the position loop; with none, a pad stops at each side
+// there. The sides are kept in the order of their names, so the hash does not depend on the order in which the caller
+// gives them.
 class WorkspaceBounds {
  public:
   explicit WorkspaceBounds(std::vector<Side> sides, const Eigen::Matrix4d& base_pose = Eigen::Matrix4d::Identity(),
                            double touch_speed = shared_kinematics::GuardParams{}.touch_speed,
-                           double press_cap = DEFAULT_PRESS_CAP)
-      : sides_(std::move(sides)), base_pose_(base_pose), touch_speed_(touch_speed), press_cap_(press_cap) {
+                           double press_cap = DEFAULT_PRESS_CAP,
+                           std::optional<double> position_press_cap = std::nullopt)
+      : sides_(std::move(sides)),
+        base_pose_(base_pose),
+        touch_speed_(touch_speed),
+        press_cap_(press_cap),
+        position_press_cap_(position_press_cap) {
     std::sort(sides_.begin(), sides_.end(), [](const Side& a, const Side& b) { return a.name < b.name; });
     validate_();
     hash_ = compute_hash_();
@@ -57,8 +63,9 @@ class WorkspaceBounds {
   const Eigen::Matrix4d& base_pose() const { return base_pose_; }
   double touch_speed() const { return touch_speed_; }
   double press_cap() const { return press_cap_; }
+  const std::optional<double>& position_press_cap() const { return position_press_cap_; }
   // 16 hex digits of the 64-bit FNV-1a hash of the names, the kinds, every number of the sides, the base pose, the
-  // touch speed and the press cap.
+  // touch speed, the press cap, and the position press cap when it is set.
   const std::string& hash() const { return hash_; }
 
  private:
@@ -86,6 +93,8 @@ class WorkspaceBounds {
       throw std::invalid_argument("the touch speed must be finite and more than 0");
     if (!std::isfinite(press_cap_) || !(press_cap_ > 0.0))
       throw std::invalid_argument("the press cap must be finite and more than 0");
+    if (position_press_cap_ && !(std::isfinite(*position_press_cap_) && *position_press_cap_ > 0.0))
+      throw std::invalid_argument("the position press cap must be finite and more than 0");
   }
 
   std::string compute_hash_() const {
@@ -114,6 +123,7 @@ class WorkspaceBounds {
     for (int i = 0; i < 16; ++i) number(base_pose_(i));
     number(touch_speed_);
     number(press_cap_);
+    if (position_press_cap_) number(*position_press_cap_);
     static const char* digits = "0123456789abcdef";
     std::string out(16, '0');
     for (int i = 15; i >= 0; --i, h >>= 4) out[i] = digits[h & 0xf];
@@ -124,6 +134,7 @@ class WorkspaceBounds {
   Eigen::Matrix4d base_pose_;
   double touch_speed_;
   double press_cap_;
+  std::optional<double> position_press_cap_;
   std::string hash_;
 };
 
@@ -139,10 +150,12 @@ struct GuardReport {
   // Per side: the deepest that a bounded part went past its floor at that side, from the measured joints, m. A pad
   // counts only past the pad allowance of its side, in both control loops. A side that no part passed has no entry.
   std::map<std::string, double> deepest;
-  // Per side: how many torque-loop ticks the press cap held the reference back from a pad past that side.
+  // Per side: how many ticks the press cap held the reference back from a pad past that side, or, in the position loop,
+  // slowed a pad lower than PRESS_PARAMS.zone over that side.
   std::map<std::string, std::uint64_t> pressed_ticks;
-  // Per side: the most force with which the torque loop pressed a pad past that side, N, as the spring of the law
-  // gives it. A side that no pad was pressed past has no entry.
+  // Per side: the most force with which the loop pressed a pad past that side, or, in the position loop, a pad
+  // lower than PRESS_PARAMS.zone over it, N, as the spring of the law or the joint stiffness gives it. A side with no
+  // press has no entry.
   std::map<std::string, double> peak_press;
 };
 

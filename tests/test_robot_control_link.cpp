@@ -32,6 +32,7 @@
 
 #include "control_thread_heap.hpp"
 #include "fr3_with_gripper.hpp"
+#include "pads_below_the_gripper.hpp"
 #include "robot.hpp"
 
 namespace {
@@ -1477,28 +1478,6 @@ void the_state_keeps_the_deepest_pass_past_a_floor() {
   robot.stop();
 }
 
-// The hand down, the flange 0.17 m over the base plane.
-constexpr std::array<double, 7> HAND_DOWN = {0.0, 0.2, 0.0, -2.2, 0.0, 2.4, 0.7853981633974483};
-
-// The FR3 with a gripper body that ends 45 mm above a pad point, so the pad can go a few cm past a desk.
-shared_kinematics::ArmModel fr3_with_pads_below_the_gripper() {
-  shared_kinematics::ArmModel model = positronic_franka::fr3_arm_model();
-  for (const auto& c : model.self.capsules) model.bodies.push_back({c, shared_kinematics::Role::kRigid, c.link > 2});
-  const int flange = positronic_franka::FR3_FLANGE_LINK;
-  model.bodies.push_back({{"gripper", flange, {0, 0, 0.01}, {0, 0, 0.08}, 0.03}, shared_kinematics::Role::kRigid});
-  model.bodies.push_back({{"pads", flange, {0, 0, 0.155}, {0, 0, 0.155}, 0.0}, shared_kinematics::Role::kPad});
-  return model;
-}
-
-// The distance of the pad point of fr3_with_pads_below_the_gripper() over the plane of `bounds` at `q`, m.
-double pad_height(const WorkspaceBounds& bounds, const Vector7d& q) {
-  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
-  model.self.pairs.clear();
-  for (const auto& row : shared_kinematics::Guard(model, bounds.sides()).distances(q).planes)
-    if (row.body == "pads") return row.distance;
-  throw Failure{"the model has no pad"};
-}
-
 // A desk 1 mm under the pad at HAND_DOWN, with a pad depth of 30 mm.
 WorkspaceBounds a_desk_under_the_pad(double touch_speed = shared_kinematics::GuardParams{}.touch_speed) {
   const auto desk_at = [touch_speed](double d) {
@@ -1530,7 +1509,7 @@ Robot robot_with_the_hand_down(const WorkspaceBounds& bounds, const positronic_f
                fr3_with_pads_below_the_gripper());
 }
 
-// The position loop is stiff, so its target stops the pad at the desk. The torque loop lets the pad go the pad depth.
+// With no position press cap, the position loop stops the pad at the desk. The torque loop lets it go the pad depth.
 void a_target_into_the_desk_stops_the_pad_at_the_plane_in_the_position_loop_only() {
   const Vector7d target = pad_past_the_desk(0.02);
   {
@@ -1563,7 +1542,8 @@ std::optional<double> deepest_desk_pass_on_a_move_up_from(const Vector7d& start)
   return deepest.at("desk");
 }
 
-// The position loop stops a pad at the desk, but it reports the depth past the box of the bounds, with its pad depth.
+// With no position press cap, the position loop stops a pad at the desk, but it reports the depth past the box of the
+// bounds, with its pad depth.
 void the_position_loop_reports_the_depth_past_the_box_with_its_pad_depth() {
   const std::optional<double> inside = deepest_desk_pass_on_a_move_up_from(pad_past_the_desk(0.01));
   check(!inside, "a pad 10 mm in its 30 mm depth reports a pass of " + std::to_string(inside.value_or(0.0)) + " m");

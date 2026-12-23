@@ -40,6 +40,7 @@
 #include "trajectory_generator.hpp"
 #include "arm_guards.hpp"
 #include "plan_check.hpp"
+#include "press_limit.hpp"
 #include "reference_envelope.hpp"
 #include "robot_state.hpp"
 #include "thread_scheduling.hpp"
@@ -501,7 +502,7 @@ private:
     }
   }
 
-  void run_joint_position_control_(InternalImpedance) {
+  void run_joint_position_control_(const InternalImpedance& mode) {
     std::string thread_error;
     try {
       TrajectoryGenerator traj(relative_dynamics_factor_, JointRange{FR3_JOINT_LOWER_LIMITS, FR3_JOINT_UPPER_LIMITS});
@@ -515,6 +516,7 @@ private:
          stopping = false,
          guard = LoopGuard{},
          plan_check = PlanCheck{},
+         press_limit = PlanPressLimit(mode.k_theta),
          slowed_by = std::optional<std::string_view>{},
          checked_goal = std::uint64_t{0},  // the goal of checked_target, also after it settles
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
@@ -573,7 +575,11 @@ private:
           if (guard.target && !stopping)
             step_the_plan_check_(guard, traj, plan_check, slowed_by, checked_goal, checked_target);
 
-          auto pos = traj.step(period.toSec());
+          double pace = 1.0;
+          if (guard.position_press_cap && !stopping)
+            pace = limit_the_press_(guard, st, press_limit, traj, plan_check, checked_goal, checked_target);
+
+          auto pos = traj.step(period.toSec(), pace);
 
           // Arrival is physical — at the reference and not moving — not an exhausted trajectory,
           // which the internal controller only tracks approximately. `traj.active()` is passed
@@ -1062,6 +1068,8 @@ private:
     std::uint64_t version = 0;
     // The press cap of the box, N; 0 with no bounds.
     double press_cap = 0.0;
+    // The press cap of the box in the position loop, N; empty where a pad stops at each side there.
+    std::optional<double> position_press_cap;
     // The gripper opening of this tick: from the measured to the commanded one, and the measured one alone.
     sk::Opening motion;
     sk::Opening measured;
@@ -1089,6 +1097,7 @@ private:
     // The torque loop's box is the box of the bounds, with their pad allowance.
     guard.depth = guards_.torque.box;
     guard.press_cap = workspace_bounds_ ? workspace_bounds_->press_cap() : 0.0;
+    guard.position_press_cap = workspace_bounds_ ? workspace_bounds_->position_press_cap() : std::nullopt;
     guard.version = guards_version_.load();
   }
 
@@ -1166,6 +1175,32 @@ private:
                         TrajectoryGenerator& traj, std::uint64_t goal, const Vector7d& target) {
     if (pass && plan_check.brakes_at(*pass, *guard.target, traj))
       brake_before_a_floor_(pass->side, traj, guard.version, goal, target);
+  }
+
+  // One tick of the press limit of the position loop: the pace for the plan to `target`. A target that yields takes the
+  // place of `target`, and the move `goal` ends BOUNDED there. When the planner refuses it, the arm brakes to rest.
+  // Reads the rows of record_deepest_.
+  double limit_the_press_(LoopGuard& guard, const franka::RobotState& st, PlanPressLimit& press_limit,
+                          TrajectoryGenerator& traj, PlanCheck& plan_check, std::uint64_t goal, Vector7d& target) {
+    const PressTick tick =
+        press_limit.tick(*guard.depth, guard.rows.planes, Eigen::Map<const Vector7d>(st.q.data()), st.O_F_ext_hat_K,
+                         *guard.position_press_cap, traj, guard.scratch, guard.measured);
+    {
+      std::lock_guard<std::mutex> lk(guard_mutex_);
+      if (guards_version_.load() == guard.version) {
+        if (tick.side) guard_counts_.record_press(*tick.side, tick.press);
+        if (tick.slowed_by) guard_counts_.count_pressed(*tick.slowed_by);
+      }
+    }
+    if (!tick.yielded) return tick.pace;
+    if (!traj.set_target(*tick.yielded)) {
+      brake_before_a_floor_(tick.yields_at, traj, guard.version, goal, target);
+      return 1.0;
+    }
+    end_the_move_short_(goal, target, *tick.yielded, tick.yields_at, guard.version);
+    target = *tick.yielded;
+    brake_at_a_pass_(plan_check.start(*guard.target, traj, guard.motion), guard, plan_check, traj, goal, target);
+    return 1.0;
   }
 
   // Brakes the position loop, whose plan to `target` takes a bounded part past its floor at `side`, or two links closer
