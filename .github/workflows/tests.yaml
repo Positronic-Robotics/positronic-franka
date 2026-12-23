@@ -153,12 +153,13 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      # The tests read models and joint speed limits that the shared-kinematics package of shared_kinematics.ref
-      # builds.
+      # The tests read models and joint speed limits that the shared-kinematics package builds, at the commit in
+      # shared_kinematics.ref.
       - name: Install the shared-kinematics package
         run: |
           uv venv --python 3.11
-          uv pip install --python .venv/bin/python shared-kinematics==0.1.12
+          repo=https://github.com/Positronic-Robotics/shared-kinematics.git
+          uv pip install --python .venv/bin/python "shared-kinematics @ git+$repo@$(head -n 1 shared_kinematics.ref)"
 
       # The test embeds the Python of the venv and needs no libfranka.
       - name: Run the arm model tests
