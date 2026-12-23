@@ -63,6 +63,13 @@ inline ArmGuards make_arm_guards(const sk::ArmModel& model, const std::optional<
   return guards;
 }
 
+// The guard of the self pairs of `model` alone: no side and no body. It has no pair with the self-collision clip off.
+inline sk::Guard self_guard(sk::ArmModel model, bool clip_self_collision) {
+  model.bodies.clear();
+  if (!clip_self_collision) model.self.pairs.clear();
+  return sk::Guard(std::move(model), {}, fr3_guard_params());
+}
+
 // `bounds` with no pad past a side: a pad allowance above 0 becomes 0, and a pad margin stays.
 inline std::optional<WorkspaceBounds> with_no_pad_depth(const std::optional<WorkspaceBounds>& bounds) {
   if (!bounds) return std::nullopt;

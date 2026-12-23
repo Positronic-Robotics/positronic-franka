@@ -63,6 +63,10 @@
   a pad that meets an object in its slide pushes on it with the spring, as it does under the press cap. The cap reads
   each side alone: with a pad on a desk and against a wall at once, a simulation gives 15.9 N on the desk at a cap of 10
   N, and 14.5 N before.
+- With the self-collision clip, the check of the self pairs in the torque loop skips a point when the last pose that it
+  read proves each pair above its clearance, and no longer computes the distances to the sides, which it did not use. It
+  finds the same passes as before, so the moves do not change. A tick of a slide at the press cap checks 16 points again.
+  In a simulation its median time falls from 0.27 ms to 0.06 ms, and to 0.09 ms with two links near their clearance.
 - `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
   `position_press_cap` that each arm shares.
 

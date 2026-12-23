@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <shared_kinematics/shared_kinematics.hpp>
@@ -222,21 +223,35 @@ class PlanCheck {
 // The check of a straight joint move against the self pairs of a guard, as the clip checks them: at points close
 // enough that a pair falls at most the path tolerance below its floor between two of them, and at least the least
 // samples of the guard. The torque loop checks PLAN_CHECK_SAMPLES points at each tick, and moves its reference only on
-// the checked part of the move. The speed scale of the box keeps the reference off the sides. Its calls keep their
-// work in the check, so a call after the first with the same guard takes no heap memory.
+// the checked part of the move. The speed scale of the box keeps the reference off the sides. With no self pair each
+// move is clear.
+//
+// The check reads the clearances at a point only when the last read pose does not prove that point clear. That is
+// safe: a joint change dq changes no clearance by more than self_rate_bounds() . |dq|, the bound that also sets the
+// distance between the points. So where that is less than the least clearance above its limit at the read pose, each
+// pair is above its limit. A read pose with a pair at or below its limit proves nothing.
 class LineCheck {
  public:
+  // `self` holds the self pairs. A side or a body in it only adds time to each read. The storage is sized here, so no
+  // later call takes heap memory.
+  explicit LineCheck(shared_kinematics::Guard self) : self_(std::move(self)) {
+    limits_.resize(self_.model().self.pairs.size());
+    for (std::size_t k = 0; k < limits_.size(); ++k) limits_[k] = self_.self_pair_limit(static_cast<int>(k));
+    floors_ = limits_;
+    read_(0.5 * (self_.joint_lower() + self_.joint_upper()));
+  }
+
   // Starts the check of the move from `from` to `to`.
-  void start(const shared_kinematics::Guard& guard, const Vector7d& from, const Vector7d& to) {
+  void start(const Vector7d& from, const Vector7d& to) {
+    clear();
+    if (limits_.empty()) return;
     from_ = from;
     to_ = to;
-    const double change = guard.self_rate_bounds().dot((to - from).cwiseAbs());
-    samples_ = std::max(guard.params().least_samples,
-                        static_cast<int>(std::ceil(change / (2 * guard.params().path_tolerance))));
-    checked_ = 0;
+    const double change = self_.self_rate_bounds().dot((to - from).cwiseAbs());
+    samples_ = std::max(self_.params().least_samples,
+                        static_cast<int>(std::ceil(change / (2 * self_.params().path_tolerance))));
     end_ = samples_;
-    guard.check_values(from, scratch_, start_);
-    values_.reserve(start_.size());
+    take_floors_(from);
   }
 
   // Ends the check, and keeps its storage for the next.
@@ -250,17 +265,13 @@ class LineCheck {
   bool pending() const { return checked_ < end_; }
 
   // Checks the next points of the move, up to `count`. Returns whether a point brings two links closer than the
-  // clearance, or than at the start when that is less; the move then ends at the point before it. The self pairs come
-  // first in Guard::check_values.
-  bool step(const shared_kinematics::Guard& guard, int count) {
-    const int pairs = static_cast<int>(guard.model().self.pairs.size());
+  // clearance, or than at the start when that is less; the move then ends at the point before it.
+  bool step(int count) {
     for (int i = 0; i < count && pending(); ++i) {
-      guard.check_values(point_(checked_ + 1), scratch_, values_);
-      for (int k = 0; k < pairs; ++k)
-        if (values_[k] < std::min(guard.self_pair_limit(k), start_[k])) {
-          end_ = checked_;
-          return true;
-        }
+      if (!above_the_floors_(point_(checked_ + 1))) {
+        end_ = checked_;
+        return true;
+      }
       ++checked_;
     }
     return false;
@@ -268,13 +279,10 @@ class LineCheck {
 
   // Whether a step from `from` to `to` brings no two links closer than the clearance, or than at `from` when that is
   // less. It ends the check of the move.
-  bool clear_step(const shared_kinematics::Guard& guard, const Vector7d& from, const Vector7d& to) {
+  bool clear_step(const Vector7d& from, const Vector7d& to) {
     clear();
-    guard.check_values(from, scratch_, start_);
-    guard.check_values(to, scratch_, values_);
-    for (std::size_t k = 0; k < guard.model().self.pairs.size(); ++k)
-      if (values_[k] < std::min(guard.self_pair_limit(static_cast<int>(k)), start_[k])) return false;
-    return true;
+    take_floors_(from);
+    return above_the_floors_(to);
   }
 
   // The last point of the move that the check let through.
@@ -293,16 +301,52 @@ class LineCheck {
  private:
   Vector7d point_(int i) const { return i >= samples_ ? to_ : Vector7d(from_ + (to_ - from_) * i / samples_); }
 
+  void read_(const Vector7d& q) {
+    self_.check_values(q, scratch_, clearances_);
+    read_at_ = q;
+    least_above_ = std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0; k < limits_.size(); ++k)
+      least_above_ = std::min(least_above_, clearances_[k] - limits_[k]);
+  }
+
+  // Whether the last read pose proves each pair above its limit at `q`.
+  bool proved_clear_(const Vector7d& q) const {
+    // Far above the rounding of a clearance and far below the path tolerance, m.
+    constexpr double ROUNDING = 1e-9;
+    return self_.self_rate_bounds().dot((q - read_at_).cwiseAbs()) < least_above_ - ROUNDING;
+  }
+
+  // The floor of each pair on a move from `from`: its limit, or its clearance at `from` when that is less.
+  void take_floors_(const Vector7d& from) {
+    floors_ = limits_;
+    if (proved_clear_(from)) return;
+    if (read_at_ != from) read_(from);
+    for (std::size_t k = 0; k < floors_.size(); ++k) floors_[k] = std::min(limits_[k], clearances_[k]);
+  }
+
+  bool above_the_floors_(const Vector7d& q) {
+    if (proved_clear_(q)) return true;
+    if (read_at_ != q) read_(q);
+    for (std::size_t k = 0; k < floors_.size(); ++k)
+      if (clearances_[k] < floors_[k]) return false;
+    return true;
+  }
+
+  shared_kinematics::Guard self_;
+  // The limit of each self pair, in the order of Guard::check_values.
+  std::vector<double> limits_;
   Vector7d from_ = Vector7d::Zero();
   Vector7d to_ = Vector7d::Zero();
   int samples_ = 0;
   int checked_ = 0;
   int end_ = 0;
-  // The value of each check at the start of the move, in the order of Guard::check_values.
-  std::vector<double> start_;
-  // The work storage of the calls.
+  std::vector<double> floors_;
+  // The last read pose, its clearances, and the least of them above its limit.
+  Vector7d read_at_ = Vector7d::Zero();
+  std::vector<double> clearances_;
+  double least_above_ = 0.0;
+  // The work storage of the reads.
   shared_kinematics::Guard::Scratch scratch_;
-  std::vector<double> values_;
 };
 
 // Near a side the position loop plays its plan at a velocity scale of 1, 1/2, 1/4 and so on, down to this one.
