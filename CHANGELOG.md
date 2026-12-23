@@ -54,7 +54,8 @@
   counted only the clip and the brake. The IK keeps each part 1 cm above its floor at a side, so a pose past a side
   counted 0.
 - `inverse_kinematics_with_limits` solves with `shared_kinematics.ReachSolver`, on the kinematics that the robot
-  reports. The answers do not change by more than 1e-7 rad.
+  reports. From the same joints, an answer does not change by more than 1e-7 rad. In a stream, where each answer starts
+  from the last one, the answers change by less than 1e-5 rad.
 - The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
   margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
   before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
