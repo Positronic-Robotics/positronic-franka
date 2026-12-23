@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "arm_guards.hpp"
+#include "fr3_with_gripper.hpp"
 #include "pose_ik.hpp"
 #include "workspace_bounds.hpp"
 
@@ -289,6 +290,31 @@ void a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound() {
         "the IK slide takes joint 4 to " + std::to_string(ik.q(3)) + " rad");
 }
 
+// A move into the desk whose slide takes joint 4 to its lower limit. Its ends keep 0.05 rad to each limit.
+void a_slide_of_a_joint_target_keeps_the_joint_limit_margin() {
+  const double margin = 0.05, least = positronic_franka::FR3_JOINT_LOWER_LIMITS[3] + margin;
+  const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.02, 0.006, -0.005}});
+  Eigen::VectorXd from(7), to(7);
+  from << -0.249, 0.649, -0.430, -2.992, 0.741, 2.013, 2.382;
+  to << 0.096, 0.064, -0.342, -2.682, 1.603, 2.224, 2.707;
+  for (const bool clip_self : {false, true}) {
+    const auto guards = positronic_franka::make_loop_guards(fr3_with_gripper(), bounds, clip_self, margin);
+    for (const auto* loop : {&guards.position, &guards.torque}) {
+      const shared_kinematics::ClipResult wide = loop->target->clip(from, to);
+      check(wide.slid && wide.q(3) < least - 0.02, "with no margin the slide keeps joint 4 away from its limit");
+      const shared_kinematics::ClipResult clip = loop->slide->clip(from, to);
+      check(clip.slid && clip.bound_sides == wide.bound_sides, "with the margin the move does not slide");
+      check(clip.q(3) == least, "the slide takes joint 4 to " + std::to_string(clip.q(3)) + " rad");
+    }
+  }
+}
+
+void a_joint_limit_margin_that_leaves_no_range_is_refused() {
+  for (const double margin : {-0.01, 1.5, std::numeric_limits<double>::quiet_NaN()})
+    check(refused([&] { positronic_franka::make_loop_guards(fr3_with_gripper(), std::nullopt, false, margin); }),
+          "a joint limit margin of " + std::to_string(margin) + " rad is taken");
+}
+
 void bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused() {
   const WorkspaceBounds bounds(desk_and_front());
   check(refused([&] { positronic_franka::make_arm_guards(positronic_franka::fr3_arm_model(), bounds, false); }),
@@ -328,6 +354,8 @@ int main() {
        with_bounds_a_joint_target_past_an_fr3_limit_stops_at_the_limit},
       {"a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound",
        a_slide_of_the_ik_at_a_side_keeps_joint_4_at_or_below_its_ik_bound},
+      {"a_slide_of_a_joint_target_keeps_the_joint_limit_margin", a_slide_of_a_joint_target_keeps_the_joint_limit_margin},
+      {"a_joint_limit_margin_that_leaves_no_range_is_refused", a_joint_limit_margin_that_leaves_no_range_is_refused},
       {"bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused",
        bounds_on_a_model_with_no_bounded_part_or_a_model_of_other_joints_are_refused},
   };

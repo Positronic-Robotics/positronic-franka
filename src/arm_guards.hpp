@@ -21,14 +21,19 @@ struct ArmGuards {
   std::shared_ptr<const sk::Guard> ik;
   // set_target_joints: the box, and the self pairs when the self-collision clip is on.
   std::shared_ptr<const sk::Guard> target;
+  // `target` for a move whose slide passes the joint limit margin: it keeps each joint that far inside its limits. Empty
+  // with no bounds.
+  std::shared_ptr<const sk::Guard> slide;
   // The control loops: the box alone.
   std::shared_ptr<const sk::Guard> box;
 };
 
-// The guards of `model` with `bounds`. The arm base takes the base pose of the bounds. Raises std::invalid_argument
-// for a model whose joints are not the 7 of the FR3, and for bounds on a model with no bounded part.
+// The guards of `model` with `bounds`. The arm base takes the base pose of the bounds. A slide of a joint target keeps
+// each joint `joint_limit_margin` rad inside its limits, or where the move starts when that is past the margin. Raises
+// std::invalid_argument for a model whose joints are not the 7 of the FR3, for bounds on a model with no bounded part,
+// and for a margin that is negative or leaves a joint no range.
 inline ArmGuards make_arm_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,
-                                 bool clip_self_collision) {
+                                 bool clip_self_collision, double joint_limit_margin = 0.0) {
   if (model.chain.joint_count() != 7) throw std::invalid_argument("the arm model must have the 7 joints of the FR3");
   sk::ArmModel placed = model;
   std::vector<sk::Plane> planes;
@@ -51,6 +56,10 @@ inline ArmGuards make_arm_guards(const sk::ArmModel& model, const std::optional<
     guards.target = std::make_shared<const sk::Guard>(placed, planes, params);
   else
     guards.target = guards.box;
+  sk::GuardParams inside = params;
+  inside.joint_limit_margin = joint_limit_margin;
+  const auto slide = std::make_shared<const sk::Guard>(clip_self_collision ? placed : no_self, planes, inside);
+  if (bounds) guards.slide = slide;
   return guards;
 }
 
@@ -71,10 +80,11 @@ struct LoopGuards {
 };
 
 inline LoopGuards make_loop_guards(const sk::ArmModel& model, const std::optional<WorkspaceBounds>& bounds,
-                                   bool clip_self_collision) {
+                                   bool clip_self_collision, double joint_limit_margin = 0.0) {
   const bool limits_the_press = bounds && bounds->position_press_cap();
-  return {make_arm_guards(model, limits_the_press ? bounds : with_no_pad_depth(bounds), clip_self_collision),
-          make_arm_guards(model, bounds, clip_self_collision)};
+  return {make_arm_guards(model, limits_the_press ? bounds : with_no_pad_depth(bounds), clip_self_collision,
+                          joint_limit_margin),
+          make_arm_guards(model, bounds, clip_self_collision, joint_limit_margin)};
 }
 
 }  // namespace positronic_franka

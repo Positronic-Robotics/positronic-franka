@@ -32,6 +32,10 @@
     as libfranka gives it near a singularity, stops it.
 
   `State.guard.pressed_ticks` and `peak_press` count the presses of the position loop too, only with this cap.
+- `Robot(..., joint_limit_margin=...)` takes how far, in rad, inside its limits a joint target that slides along a side of
+  the box keeps each joint. A caller that keeps its targets a margin inside the limits gives the same margin here:
+  before, a slide could take a joint past it, up to the limit. A slide that starts past the margin goes no farther past
+  it. A target that meets no side goes on as commanded. 0, the default, lets a slide go to the limits, as before.
 
 ### Changed
 - **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
