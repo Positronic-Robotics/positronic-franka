@@ -297,7 +297,8 @@ PYBIND11_MODULE(_franka, m) {
                        const positronic_franka::ControlMode& control_mode, double control_link_timeout_s,
                        std::optional<positronic_franka::WorkspaceBounds> workspace_bounds,
                        bool clip_joint_targets_self_collision, const py::object& arm_model,
-                       const py::object& joint_speed_limits, double reference_share, double joint_limit_margin) {
+                       const py::object& joint_speed_limits, double reference_share,
+                       std::optional<double> joint_limit_margin) {
              std::optional<sk::ArmModel> model;
              if (!arm_model.is_none()) model = positronic_franka::arm_model_from(arm_model);
              std::optional<sk::JointSpeedLimits> speed_limits;
@@ -317,7 +318,8 @@ PYBIND11_MODULE(_franka, m) {
            py::arg("workspace_bounds") = py::none(),
            py::arg("clip_joint_targets_self_collision") = false, py::arg("arm_model") = py::none(),
            py::arg("joint_speed_limits") = py::none(),
-           py::arg("reference_share") = positronic_franka::MAX_REFERENCE_SHARE, py::arg("joint_limit_margin") = 0.0,
+           py::arg("reference_share") = positronic_franka::MAX_REFERENCE_SHARE,
+           py::arg("joint_limit_margin") = py::none(),
            "control_link_timeout_s: a running control loop with no robot state for this long, in seconds, is "
            "stuck: state() reports an error, goal() aborts the move, and a stop raises RuntimeError. Default 10 s. "
            "workspace_bounds: the WorkspaceBounds at the start, or None, the default, for no bounds. Bounds need "
@@ -339,7 +341,9 @@ PYBIND11_MODULE(_franka, m) {
            "joint_limit_margin: a joint target that slides along a side of the box keeps each joint this far, rad, "
            "inside its limits, or where the move starts when that is past the margin. The target itself is not cut "
            "at the margin. The moves of the press caps keep the margin too, but a press of the position loop that "
-           "comes off in no other way takes a joint past it. 0, the default, lets a slide go to the limits")
+           "comes off in no other way takes a joint past it. 0 lets a slide go to the limits. With None, the "
+           "default, a joint target slides to the limits too, but at the press cap of a side the SoftwareImpedance "
+           "torque loop stops the arm and does not slide it")
       .def("set_workspace_bounds", &positronic_franka::Robot::set_workspace_bounds, py::arg("bounds"),
            "Set the WorkspaceBounds, or None for no bounds, and start a new guard report in the state. Only at "
            "rest: raises RuntimeError while a move is in flight or the arm moves")

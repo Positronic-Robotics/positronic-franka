@@ -6,10 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
-#include <fstream>
 #include <functional>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +16,7 @@
 #include "fr3_speed_limits.hpp"
 #include "impedance_law.hpp"
 #include "reference_envelope.hpp"
+#include "teleop_joint_targets.hpp"
 
 namespace {
 
@@ -379,39 +378,20 @@ void a_tick_over_the_most_step_time_counts_that_time() {
                                                               " rad on joint 5, not 12 mrad");
 }
 
-// The recorded teleop stream in tests/data, read from the repository root: the time in ms, then the targets.
-std::vector<std::pair<int, Vector7d>> teleop_joint_targets() {
-  const char* path = "tests/data/teleop_joint_targets.txt";
-  std::ifstream in(path);
-  check(in.good(), std::string("cannot read ") + path + " from the working directory");
-  std::vector<std::pair<int, Vector7d>> targets;
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream row(line);
-    std::pair<int, Vector7d> target;
-    row >> target.first;
-    for (int i = 0; i < 7; ++i) row >> target.second(i);
-    check(!row.fail(), std::string("a bad line in ") + path);
-    targets.push_back(target);
-  }
-  return targets;
-}
-
 // Far from the joint limits the brake slows nothing: on each tick of a recorded teleop stream, at 1.5 rad/s, the step
 // of the reference equals the flat cap step from the same point to 1e-12 rad.
 void far_from_the_limits_each_tick_of_a_teleop_stream_steps_as_the_flat_cap() {
   const Vector7d cap = Vector7d::Constant(1.5);
   const sk::RateLimiter limiter = reference_limiter(cap);
-  const std::vector<std::pair<int, Vector7d>> targets = teleop_joint_targets();
+  const std::vector<TimedTarget> targets = teleop_joint_targets();
   sk::RateStep step(7);
-  Vector7d ref = targets.front().second;
+  Vector7d ref = targets.front().q;
   int tick = 0;
   double worst = 0.0;
   for (std::size_t i = 1; i < targets.size(); ++i)
-    for (; tick < targets[i].first; ++tick) {
-      const Vector7d flat = flat_cap_step(ref, targets[i].second, cap, 1e-3);
-      ref = reference_step(limiter, ref, targets[i].second, 1e-3, step);
+    for (; tick < targets[i].ms; ++tick) {
+      const Vector7d flat = flat_cap_step(ref, targets[i].q, cap, 1e-3);
+      ref = reference_step(limiter, ref, targets[i].q, 1e-3, step);
       check(step.joint_limit.empty(), "the brake slows tick " + std::to_string(tick));
       worst = std::max(worst, (ref - flat).cwiseAbs().maxCoeff());
     }
