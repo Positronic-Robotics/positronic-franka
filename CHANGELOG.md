@@ -36,6 +36,12 @@
   the box keeps each joint. A caller that keeps its targets a margin inside the limits gives the same margin here:
   before, a slide could take a joint past it, up to the limit. A slide that starts past the margin goes no farther past
   it. A target that meets no side goes on as commanded. 0, the default, lets a slide go to the limits, as before.
+  The moves of the press caps keep the margin too:
+  - In the torque loop, a slide at the press cap holds a joint that it would take past the margin, and the other joints
+    slide on with no pad deeper.
+  - In the position loop, a target that yields and a lift hold a joint at the margin, and the other joints lift the
+    pad. The hand can then turn and move aside a little. When the pad cannot go up inside the margin, or a joint would
+    turn more than 3 times as far, the joint goes past the margin, up to its limit, so that the press comes off.
 
 ### Changed
 - **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever

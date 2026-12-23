@@ -35,6 +35,7 @@
 #include "control_modes.hpp"
 #include "franka_speed_curve.hpp"
 #include "impedance_law.hpp"
+#include "joint_margin.hpp"
 #include "last_gripper_report.hpp"
 #include "pose_ik.hpp"
 #include "trajectory_generator.hpp"
@@ -519,7 +520,7 @@ private:
          stopping = false,
          guard = LoopGuard{},
          plan_check = PlanCheck{},
-         press_limit = PlanPressLimit(mode.k_theta),
+         press_limit = PlanPressLimit(mode.k_theta, joint_limit_margin_),
          slowed_by = std::optional<std::string_view>{},
          checked_goal = std::uint64_t{0},  // the goal of checked_target, also after it settles
          checked_target = Vector7d(Vector7d::Zero())](const franka::RobotState& st,
@@ -747,6 +748,8 @@ private:
           const Matrix7d Kp = J.transpose() * gains.Kx.asDiagonal() * J + Matrix7d(gains.Kq.asDiagonal());
           next_ref = line_check.within_checked(next_ref);
           if (guard.box && cap_the_press_(guard, q, ref, next_ref, Kp)) {
+            if (passes_margin(arm_model_.chain, joint_limit_margin_, ref, guard.pressed.q))
+              slide_inside_the_margin_(guard, ref, next_ref, Kp);
             next_ref = slide_within_limits_(guard, *limiter, gains, st, ref, period.toSec());
             // The slide leaves the line to the target, so the self pairs of the line from its end are not checked.
             if (!guard.target->model().self.pairs.empty()) {
@@ -1267,6 +1270,27 @@ private:
       if (guard.pressed.contact) guard_counts_.count_pressed(rows[*guard.pressed.contact].side);
     }
     return guard.pressed.contact.has_value();
+  }
+
+  // The slide of cap_the_press_ for the step from `ref` to `next`, with each joint that it takes past the joint limit
+  // margin held at `ref`. The other joints slide so that no pad goes deeper. Changes guard.pads_past.
+  void slide_inside_the_margin_(LoopGuard& guard, const Vector7d& ref, Vector7d next, Matrix7d Kp) {
+    constexpr double NO_PRESS = 1e-9;  // N
+    const MarginRange range(arm_model_.chain, joint_limit_margin_, ref);
+    const Vector7d on_line = guard.pressed.on_line;
+    for (int pass = 0; pass < 7 && !range.holds(guard.pressed.q); ++pass) {
+      for (int j = 0; j < 7; ++j) {
+        if (guard.pressed.q(j) >= range.lowest(j) && guard.pressed.q(j) <= range.highest(j)) continue;
+        next(j) = ref(j);
+        guard.pads_past.col(j).setZero();
+        Kp.row(j).setZero();
+        Kp.col(j).setZero();
+        Kp(j, j) = 1.0;
+      }
+      sk::cap_press_into(guard.pads_past, Kp, ref, ref, next, NO_PRESS, guard.press_scratch, guard.pressed);
+    }
+    guard.pressed.q = guard.pressed.q.cwiseMax(range.lowest).cwiseMin(range.highest);
+    guard.pressed.on_line = on_line;
   }
 
   // The step from `ref` that cap_the_press_ gives, scaled to the limits that its new direction can pass: the joint

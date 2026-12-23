@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "control_thread_heap.hpp"
+#include "joint_margin.hpp"
 #include "pads_below_the_gripper.hpp"
 #include "robot.hpp"
 
@@ -73,19 +74,22 @@ WorkspaceBounds desk_bounds_from(const Eigen::Isometry3d& base) {
       TOUCH_SPEED, positronic_franka::DEFAULT_PRESS_CAP, CAP);
 }
 
-// HAND_DOWN with the hand moved by `offset`, m, and not turned.
-Vector7d hand_moved_by(const Eigen::Vector3d& offset) {
-  Vector7d q = hand_down();
+// `from` with the hand moved by `offset`, m, and not turned. With an `elbow`, rad, joint 3 stays that far from `from`,
+// and turns the elbow aside.
+Vector7d hand_moved_by(const Eigen::Vector3d& offset, const Vector7d& from = hand_down(), double elbow = 0.0) {
+  Vector7d q = from;
   const auto flange = [](const Vector7d& at) {
     std::array<double, 7> joints;
     Eigen::Map<Vector7d>(joints.data()) = at;
     return franka::fake::fr3_flange(joints);
   };
   const Eigen::Matrix4d start = Eigen::Map<const Eigen::Matrix4d>(flange(q).pose.data());
+  q(2) += elbow;
   for (int i = 0; i < 20; ++i) {
     const auto now = flange(q);
     const Eigen::Map<const Eigen::Matrix4d> T(now.pose.data());
-    const Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(now.zero_jacobian.data());
+    Eigen::Matrix<double, 6, 7> J = Eigen::Map<const Eigen::Matrix<double, 6, 7>>(now.zero_jacobian.data());
+    if (elbow != 0.0) J.col(2).setZero();
     Eigen::Matrix<double, 6, 1> step;
     step.head<3>() = start.block<3, 1>(0, 3) + offset - T.block<3, 1>(0, 3);
     const Eigen::AngleAxisd turn(Eigen::Matrix3d(start.block<3, 3>(0, 0) * T.block<3, 3>(0, 0).transpose()));
@@ -127,14 +131,15 @@ shared_kinematics::ArmModel fr3_with_a_finger() {
 class Rig {
  public:
   explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds(), double link_timeout_s = 60.0,
-               std::optional<double> opening = std::nullopt)
+               std::optional<double> opening = std::nullopt, double joint_limit_margin = 0.0)
       : bounds_(bounds), opening_(opening) {
     link().reset();
     link().use_kinematics(franka::fake::Kinematics::kFr3);
     link().place(HAND_DOWN);
     link().put_desk(desk);
     robot_.emplace("fake", franka::RealtimeConfig::kIgnore, DYNAMICS_FACTOR, InternalImpedance{}, link_timeout_s, bounds,
-                   false, opening ? fr3_with_a_finger() : fr3_with_pads_below_the_gripper());
+                   false, opening ? fr3_with_a_finger() : fr3_with_pads_below_the_gripper(), std::nullopt,
+                   positronic_franka::MAX_REFERENCE_SHARE, joint_limit_margin);
     robot_->set_target_joints(hand_down());
     for (int i = 0; i < 600 && robot_->goal().status != GoalStatus::REACHED; ++i)
       std::this_thread::sleep_for(milliseconds(5));
@@ -571,6 +576,83 @@ void a_low_hand_slides_along_the_desk() {
   check(most < 1.2 * CAP, "the slide presses with " + newtons(most));
 }
 
+// The hand down and low, so that a lift bends joint 4 toward its lower limit.
+Vector7d low_hand() { return (Vector7d() << 0.0, 0.5, 0.0, -2.2, 0.0, 2.7, 0.7853981633974483).finished(); }
+
+// The hand presses, moves aside and presses again, with the elbow aside. The margin ends where the lowest target has
+// joint 4.
+void a_press_keeps_the_joint_limit_margin() {
+  const WorkspaceBounds at_0({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.0, 0.03, -0.005}});
+  const double side = pad_height(at_0, low_hand()) - START_HEIGHT;
+  const WorkspaceBounds bounds({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -side, 0.03, -0.005}},
+                               Eigen::Matrix4d::Identity(), TOUCH_SPEED, positronic_franka::DEFAULT_PRESS_CAP, CAP);
+  Desk desk;
+  desk.height = side;
+  desk.stiffness = 5e3;
+  desk.reading_delay = 26;
+  const auto at = [&](double height, double aside) {
+    return hand_moved_by({0.0, aside, height - START_HEIGHT}, low_hand(), 0.5);
+  };
+  const std::vector<Vector7d> presses = {at(-0.02, 0.0), at(-0.02, 0.03), at(0.0, 0.05), at(-0.02, 0.0)};
+  const shared_kinematics::Chain chain = positronic_franka::fr3_arm_model().chain;
+  double lowest = 0.0;
+  for (const Vector7d& q : presses) lowest = std::min(lowest, q(3));
+  const double margin = lowest - chain.lower_limits()(3) - 1e-9;
+  const positronic_franka::MarginRange range(chain, margin, presses[0]);
+  Rig rig(desk, bounds, 60.0, std::nullopt, margin);
+  NotCounted this_thread;
+  const auto before = heap_allocations.load();
+  double past = 0.0;
+  for (std::size_t press = 0; press < presses.size(); ++press) {
+    check(range.holds(presses[press]), "a target is past the margin");
+    rig.robot().set_target_joints(presses[press]);
+    // The way down to the first press starts past the margin.
+    if (press == 0) rig.run(5.0);
+    for (int i = 0; i < 5000; ++i) {
+      rig.run(0.001);
+      const auto state = rig.robot().state();
+      for (const Vector7d& now : {state.q_d, *state.committed_target})
+        past = std::max(past, (now - range.highest).cwiseMax(range.lowest - now).maxCoeff());
+    }
+    const double rest = rig.run(0.5);
+    check(rest < CAP, "the arm rests with " + newtons(rest));
+  }
+  check(past < 1e-8, "a joint goes " + std::to_string(past) + " rad past the margin");
+  check(heap_allocations.load() == before,
+        "the presses take " + std::to_string(heap_allocations.load() - before) + " heap blocks");
+}
+
+// The arm leans back with the pad under joint 6: only joints 2 and 4 lift the pad, and the margin blocks both.
+void a_press_comes_off_when_the_margin_blocks_the_lift() {
+  const Vector7d pressed = (Vector7d() << 0.0, -0.45, 0.0, -1.5, 0.0, 0.72, 0.7853981633974483).finished();
+  const double margin = 1.4;
+  shared_kinematics::ArmModel model = fr3_with_pads_below_the_gripper();
+  model.self.pairs.clear();
+  model.bodies.erase(model.bodies.begin(), model.bodies.end() - 1);
+  const WorkspaceBounds at_0({{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), 0.0, 0.03, -0.005}});
+  // The pad at the reference is 20 mm past the side, on a desk at the side.
+  const double depth = 0.02, side = pad_height(at_0, pressed) + depth;
+  const shared_kinematics::Guard box(model,
+                                     {{"desk", SideKind::kSurface, Eigen::Vector3d::UnitZ(), -side, 0.03, -0.005}});
+  const Eigen::VectorXd up = box.distances(pressed).planes[0].gradient;
+  const Vector7d q = pressed + depth * up / up.squaredNorm();
+  positronic_franka::TrajectoryGenerator traj(DYNAMICS_FACTOR);
+  std::array<double, 7> start;
+  Eigen::Map<Vector7d>(start.data()) = pressed;
+  traj.start_at_rest(start);
+  shared_kinematics::Guard::Scratch scratch;
+  positronic_franka::PlanPressLimit limit(InternalImpedance{}.k_theta, margin);
+  const std::array<double, 6> wrench{0.0, 0.0, -2.0 * CAP, 0.0, 0.0, 0.0};
+  const auto tick = limit.tick(box, box.distances(q).planes, q, wrench, CAP, traj, scratch, {});
+  check(tick.yielded.has_value(), "the target does not yield");
+  const double height = pad_height(at_0, *tick.yielded) - side;
+  std::cout << "  the pad at the target goes from " << -depth << " to " << height << " m\n";
+  check(height > -0.5 * depth, "the pad stays at " + std::to_string(height) + " m");
+  const positronic_franka::MarginRange range(model.chain, margin, pressed);
+  check(!range.holds(*tick.yielded), "the margin does not block the lift");
+  check((*tick.yielded - pressed).cwiseAbs().maxCoeff() < 0.15, "a joint makes a large turn");
+}
+
 // The arm on its springs still moves when the loop ends. It comes to rest, so the next loop starts.
 void a_move_starts_after_a_stop_on_the_way() {
   Rig rig(desk_at(-1.0));
@@ -635,6 +717,8 @@ int main() {
       {"a_low_hand_slides_along_the_desk", a_low_hand_slides_along_the_desk},
       {"a_move_starts_after_a_stop_on_the_way", a_move_starts_after_a_stop_on_the_way},
       {"a_target_up_leaves_the_desk", a_target_up_leaves_the_desk},
+      {"a_press_keeps_the_joint_limit_margin", a_press_keeps_the_joint_limit_margin},
+      {"a_press_comes_off_when_the_margin_blocks_the_lift", a_press_comes_off_when_the_margin_blocks_the_lift},
       {"a_press_allocates_nothing", a_press_allocates_nothing},
   };
   int failed = 0;
