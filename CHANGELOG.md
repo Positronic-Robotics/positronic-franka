@@ -37,9 +37,16 @@
 - `Robot(..., joint_limit_margin=...)` takes how far, in rad, inside its limits a joint target that slides along a side of
   the box keeps each joint. A caller that keeps its targets a margin inside the limits gives the same margin here:
   before, a slide could take a joint past it, up to the limit. A slide that starts past the margin goes no farther past
-  it. A target that meets no side goes on as commanded. 0, the default, lets a slide go to the limits, as before. The
-  press caps do not read the margin: a yield of the position loop and a slide at the cap of the torque loop can still
-  take a joint past it, up to the limit.
+  it. A target that meets no side goes on as commanded. 0 lets a slide go to the limits. The moves of the press caps
+  keep the margin too:
+  - In the torque loop, a slide at the press cap holds a joint that it would take past the margin, and the other joints
+    slide on with no pad deeper.
+  - In the position loop, a target that yields and a lift hold a joint at the margin, and the other joints lift the
+    pad. The hand can then turn and move aside a little. When the pad cannot go up inside the margin, or a joint would
+    turn more than 3 times as far, the joint goes past the margin, up to its limit, so that the press comes off.
+
+  With `None`, the default, the caller says nothing of its joint range, and the arm moves as in 0.12.22: a joint target
+  slides along a side to the limits, and at the press cap of the torque loop the arm stops.
 
 ### Changed
 - **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
@@ -51,12 +58,13 @@
 - The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
   margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
   before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
-- **Behaviour.** At the press cap of a side, the `SoftwareImpedance` torque loop takes only the part that presses a pad
-  past the cap out of the reference step. The part along the side goes on, so a pad slides along a desk with the press
-  at the cap. Before, the loop scaled the whole step, and the arm stopped. The cap, and the press at which it acts, do
-  not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
-  the spring, as it does under the press cap. The cap reads each side alone: with a pad on a desk and against a wall
-  at once, a simulation gives 15.9 N on the desk at a cap of 10 N, and 14.5 N before.
+- **Behaviour, only with a `joint_limit_margin`, 0 too.** At the press cap of a side, the `SoftwareImpedance` torque
+  loop takes only the part that presses a pad past the cap out of the reference step. The part along the side goes on,
+  so a pad slides along a desk with the press at the cap. With no margin, as before, the loop scales the whole step, and
+  the arm stops. The cap, and the press at which it acts, do not change. The loop puts no cap on the force along a side:
+  a pad that meets an object in its slide pushes on it with the spring, as it does under the press cap. The cap reads
+  each side alone: with a pad on a desk and against a wall at once, a simulation gives 15.9 N on the desk at a cap of 10
+  N, and 14.5 N before.
 - The build pins shared-kinematics 0.1.13, which has `PressLimit`, the part of the limit of `position_press_cap` that
   each arm shares.
 

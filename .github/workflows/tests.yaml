@@ -312,6 +312,22 @@ jobs:
             tests/test_robot_press_slide.cpp *.o -o test_robot_press_slide
           ./test_robot_press_slide
 
+      # With no joint_limit_margin the arm moves as 0.12.22 moves it. The joints change with the compiler and the
+      # machine, so the test runs here on the sources of 0.12.22 and on these sources.
+      - name: Compare the moves with those of 0.12.22
+        run: |
+          git fetch --quiet --depth 1 origin tag v0.12.22
+          git worktree add --quiet release-0.12.22 v0.12.22
+          (cd release-0.12.22 && ../.github/scripts/fetch-shared-kinematics.sh)
+          for tree in release-0.12.22 .; do
+            g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -I tests/fake_franka -I "$tree/src" \
+              -I "$tree/shared-kinematics/include" -I shared-kinematics/tests -I external/ruckig/include \
+              -isystem /usr/include/eigen3 \
+              tests/test_robot_moves_of_0_12_22.cpp *.o -o "$tree/test_robot_moves_of_0_12_22"
+          done
+          release-0.12.22/test_robot_moves_of_0_12_22 > moves_of_0_12_22.txt
+          ./test_robot_moves_of_0_12_22 moves_of_0_12_22.txt
+
       # The fake arm holds its command as a spring, and presses on a desk.
       - name: Run the robot position press tests
         run: |
