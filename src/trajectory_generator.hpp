@@ -111,6 +111,7 @@ class TrajectoryGenerator {
   // libfranka's joint motion generator starts at rest at q_d. A plan seeded with the measured velocity
   // commands a velocity step on the first tick, and the robot stops with an acceleration discontinuity.
   void start_at_rest(const std::array<double, 7>& q_d) {
+    ++command_number_;
     input_.control_interface = ruckig::ControlInterface::Position;
     input_.current_position = q_d;
     input_.current_velocity.fill(0.0);
@@ -124,6 +125,7 @@ class TrajectoryGenerator {
   // A target equal to the target of the playing plan keeps that plan, also after the plan ends. A new plan re-times
   // every joint, and Ruckig often refuses one from the rounding residue at the end of a plan (error -111).
   bool set_target(const Vector7d& target) {
+    ++command_number_;
     std::array<double, 7> position;
     for (size_t i = 0; i < 7; ++i) position[i] = target[i];
     if (playing_plan_target_ == position) return true;
@@ -138,6 +140,7 @@ class TrajectoryGenerator {
   // at the stop call is refused often, and a refused plan keeps the arm going to the old target.
   // Returns whether the brake was planned.
   bool brake_to_rest() {
+    ++command_number_;
     input_.control_interface = ruckig::ControlInterface::Velocity;
     ruckig::Trajectory<7> brake;
     if (!plan_brake_(input_, brake)) {
@@ -271,6 +274,12 @@ class TrajectoryGenerator {
   // Counts the plans; each accepted plan or brake gets the next number.
   std::uint64_t plan_number() const { return plan_number_; }
 
+  // Counts the targets, brakes and holds asked for, also a refused or repeated one. A velocity scale does not count.
+  std::uint64_t command_number() const { return command_number_; }
+
+  // Whether the playing plan is a brake or a hold, with no target.
+  bool brakes() const { return !playing_plan_target_; }
+
   // How long the planned trajectory runs, in seconds. The move deadline adds it to the settle
   // budget, so a slow `relative_dynamics_factor` (down to 0.0001) is not cut off by a flat constant.
   double duration() const { return duration_; }
@@ -365,6 +374,7 @@ class TrajectoryGenerator {
   bool active_ = false;
   bool planned_ = false;
   std::uint64_t plan_number_ = 0;
+  std::uint64_t command_number_ = 0;
   std::optional<JointRange> brake_range_;
   std::array<double, 7> velocity_limit_{};
   double velocity_scale_ = 1.0;

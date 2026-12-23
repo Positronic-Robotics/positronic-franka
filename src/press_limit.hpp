@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -26,6 +27,8 @@ inline const shared_kinematics::PressParams PRESS_PARAMS = [] {
 }();
 // The share of the cap that a pad gives up when it may not follow its plan down to a target that yielded.
 constexpr double PRESS_EASE_SHARE = 0.1;
+// How far over its measured height a pad goes up, m, when it may not follow its plan down to any other target.
+constexpr double PRESS_LIFT = 1e-3;
 // A plan that ends nearer to a joint target than this, rad, ends at it.
 constexpr double PRESS_SAME_TARGET = 1e-6;
 // An arm with no joint faster than this, rad/s, rests.
@@ -51,6 +54,8 @@ struct PressTick {
   // The target to take in place of the target of the plan, and the side where it yields.
   std::optional<Vector7d> yielded;
   std::string_view yields_at;
+  // Whether `yielded` lifts a pad on the way to the target of the plan, or goes on to that target after the lift.
+  bool on_the_way = false;
 };
 
 // Limits the force with which the position loop presses a pad toward a side that the pad may pass. The robot holds the
@@ -58,7 +63,8 @@ struct PressTick {
 // is too deep. This class slows the plan while it takes a pad deeper, also when its target is higher: a plan that
 // starts in motion can go lower than both of its ends. The arm still slides along the side, and gives way when the
 // gripper closes against it. A plan to a target that yielded can dip too. When the limit stops the arm on it, the pad
-// goes up from there.
+// goes up from there. When the limit stops the arm on any other plan, it lifts the pad off the side, and the arm goes
+// on to its target.
 class PlanPressLimit {
  public:
   explicit PlanPressLimit(const std::array<double, 7>& stiffness) : limit_(joints_(stiffness), PRESS_PARAMS) {}
@@ -75,8 +81,8 @@ class PlanPressLimit {
       return target && (end - *target).cwiseAbs().maxCoeff() < PRESS_SAME_TARGET;
     };
     const bool rests = joints_(traj.velocity()).cwiseAbs().maxCoeff() < PRESS_REST_SPEED;
-    const bool rests_on_the_way_to_a_yield = rests && ends_at(yielded_);
-    std::optional<shared_kinematics::PadRise> ease;
+    const bool yielded = ends_at(yielded_);
+    std::optional<shared_kinematics::PadRise> up;
     const auto force = [&](const Eigen::Vector3d& n) { return measured_press(wrench, n); };
     const std::vector<shared_kinematics::PadPress>& pads = limit_.read(box, rows, q, ref, force, opening);
     for (std::size_t i = 0; i < pads.size(); ++i) {
@@ -92,18 +98,34 @@ class PlanPressLimit {
         out.side = side;
       }
       if (pace < 1.0 && (limit_.blind(pad) || limit_.speed_share(pad, cap) < 1.0)) out.slowed_by = side;
-      if (!(pace > 0.0) && rests_on_the_way_to_a_yield) {
-        const double rise = PRESS_EASE_SHARE * cap * pad.compliance;
-        if (!ease || rise > ease->rise) ease = {i, pad.height + rise, rise};
+      if (!(pace > 0.0) && rests && !traj.brakes()) {
+        const double rise = yielded ? PRESS_EASE_SHARE * cap * pad.compliance
+                                    : std::max(pad.distance - pad.height, 0.0) + PRESS_LIFT;
+        if (!up || rise > up->rise) up = {i, pad.height + rise, rise};
       }
     }
     const std::optional<shared_kinematics::PadRise> yield = limit_.yield(box, end, cap, scratch);
-    if (const auto& up = yield ? yield : ease) {
-      out.yields_at = rows[pads[up->pad].row].side;
-      out.yielded = yielded_ = limit_.raised(box, yield ? end : ref, *up, scratch);
+    if (yield || !lifts(traj)) lift_.reset();
+    if (yield || up) {
+      const shared_kinematics::PadRise& to = yield ? *yield : *up;
+      out.yields_at = rows[pads[to.pad].row].side;
+      out.yielded = limit_.raised(box, yield ? end : ref, to, scratch);
+      out.on_the_way = !yield && !yielded;
+      if (out.on_the_way)
+        lift_ = {lift_ ? lift_->then : end, traj.command_number() + 1};
+      else
+        yielded_ = out.yielded;
+    } else if (lift_ && !traj.active()) {
+      out.yielded = lift_->then;
+      out.on_the_way = true;
+      lift_.reset();
     }
     return out;
   }
+
+  // Whether a lift plays, or ended with the plan to the target after it still to come.
+  // Each new target, stop and brake of `traj` ends it.
+  bool lifts(const TrajectoryGenerator& traj) const { return lift_ && lift_->command == traj.command_number(); }
 
  private:
   static Vector7d joints_(const std::array<double, 7>& q) { return Eigen::Map<const Vector7d>(q.data()); }
@@ -112,6 +134,12 @@ class PlanPressLimit {
   PlanAhead ahead_;
   // The last target that yielded.
   std::optional<Vector7d> yielded_;
+  // The target after a lift, and the command number of the plan that lifts.
+  struct Lift {
+    Vector7d then;
+    std::uint64_t command;
+  };
+  std::optional<Lift> lift_;
 };
 
 }  // namespace positronic_franka

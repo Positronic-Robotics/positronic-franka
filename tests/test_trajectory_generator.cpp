@@ -430,6 +430,24 @@ void a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit() {
 }
 
 // A step with no pace plays the plan as it is, bit for bit.
+void each_target_brake_and_hold_is_a_new_command() {
+  TrajectoryGenerator traj(0.2);
+  traj.start_at_rest(PARK);
+  check(traj.brakes(), "a hold has a target");
+  const auto counts = [&](const std::string& what, bool counted, const std::function<void()>& command) {
+    const std::uint64_t before = traj.command_number();
+    command();
+    check((traj.command_number() != before) == counted, what);
+  };
+  counts("a target does not count", true, [&] { traj.set_target(park_plus(0.4)); });
+  check(!traj.brakes(), "a plan to a target is a brake");
+  counts("a repeated target does not count", true, [&] { traj.set_target(park_plus(0.4)); });
+  counts("a new velocity scale counts", false, [&] { traj.set_velocity_scale(0.5); });
+  counts("a refused target does not count", true, [&] { traj.set_target(park_plus(std::nan(""))); });
+  counts("a brake does not count", true, [&] { traj.brake_to_rest(); });
+  check(traj.brakes(), "a brake has a target");
+}
+
 void a_step_at_full_pace_is_the_plan() {
   TrajectoryGenerator traj(DYNAMICS_FACTOR);
   traj.start_at_rest(PARK);
@@ -466,6 +484,7 @@ int main() {
        a_new_target_at_each_tick_does_not_move_a_plan_at_pace_0},
       {"a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit",
        a_changing_pace_keeps_each_joint_to_twice_the_acceleration_limit},
+      {"each_target_brake_and_hold_is_a_new_command", each_target_brake_and_hold_is_a_new_command},
       {"a_step_at_full_pace_is_the_plan", a_step_at_full_pace_is_the_plan},
   };
   int failed = 0;

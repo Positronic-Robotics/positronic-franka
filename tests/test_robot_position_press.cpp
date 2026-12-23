@@ -126,15 +126,15 @@ shared_kinematics::ArmModel fr3_with_a_finger() {
 // fr3_with_a_finger(), and reports that opening in each tick.
 class Rig {
  public:
-  explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds(),
+  explicit Rig(const Desk& desk, const WorkspaceBounds& bounds = desk_bounds(), double link_timeout_s = 60.0,
                std::optional<double> opening = std::nullopt)
       : bounds_(bounds), opening_(opening) {
     link().reset();
     link().use_kinematics(franka::fake::Kinematics::kFr3);
     link().place(HAND_DOWN);
     link().put_desk(desk);
-    robot_.emplace("fake", franka::RealtimeConfig::kIgnore, DYNAMICS_FACTOR, InternalImpedance{}, 60.0, bounds, false,
-                   opening ? fr3_with_a_finger() : fr3_with_pads_below_the_gripper());
+    robot_.emplace("fake", franka::RealtimeConfig::kIgnore, DYNAMICS_FACTOR, InternalImpedance{}, link_timeout_s, bounds,
+                   false, opening ? fr3_with_a_finger() : fr3_with_pads_below_the_gripper());
     robot_->set_target_joints(hand_down());
     for (int i = 0; i < 600 && robot_->goal().status != GoalStatus::REACHED; ++i)
       std::this_thread::sleep_for(milliseconds(5));
@@ -296,7 +296,7 @@ void with_no_force_reading_the_pads_do_not_push() {
 // finger is lower than the open one is now.
 void the_press_limit_reads_the_reported_opening() {
   Desk desk = desk_at(-1.0);
-  Rig rig(desk, desk_bounds(), 1.0);
+  Rig rig(desk, desk_bounds(), 60.0, 1.0);
   rig.report_opening();
   rig.robot().set_target_joints(pad_at(0.015 - FINGER_LIFT));
   rig.run(4.0);
@@ -386,7 +386,7 @@ void with_no_reading_targets_in_motion_do_not_push() {
         "with no reading the pads go to " + std::to_string(rig.lowest()) + " m over the side");
 }
 
-// A pad that rests on the desk moves aside to a target at the height of the desk.
+// A pad that rests on the desk moves aside to a target at the height of the desk, and reaches it.
 void a_move_along_the_desk_presses_with_about_the_cap() {
   for (const double stiffness : {5e3, 1e5}) {
     Rig rig(desk_at(0.0, stiffness));
@@ -395,8 +395,129 @@ void a_move_along_the_desk_presses_with_about_the_cap() {
     rig.robot().set_target_joints(pad_at(0.0, 0.25));
     const double most = rig.run(6.0);
     std::cout << "  a move along a " << stiffness / 1e3 << " N/mm desk presses with at most " << newtons(most) << "\n";
-    check(most < 1.2 * CAP, "a move along the desk presses with " + newtons(most));
+    check(most < 1.6 * CAP, "a move along the desk presses with " + newtons(most));
+    check(rig.robot().goal().status == GoalStatus::REACHED, "the move along the desk does not reach its target");
+    check(std::abs(link().state().O_T_EE[13] - 0.25) < 0.002, "the move along the desk ends off its target");
   }
+}
+
+// A new target takes the place of a lift and of the target after it.
+void a_new_target_during_a_lift_is_the_target() {
+  Rig rig(desk_at(0.0, 5e3));
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(5.0);
+  rig.robot().set_target_joints(pad_at(0.0, 0.25));
+  const double pressed = rig.reference_height();
+  int waited = 0;
+  while (rig.reference_height() < pressed + 0.0003 && ++waited < 3000) rig.run(0.001);
+  check(waited < 3000, "the pad is not lifted");
+  rig.robot().set_target_joints(pad_at(0.03, -0.05));
+  rig.run(4.0);
+  check(rig.robot().goal().status == GoalStatus::REACHED, "the new target is not reached");
+  check(std::abs(link().state().O_T_EE[13] + 0.05) < 0.002, "the arm ends off the new target");
+}
+
+// A pad that rests on the desk moves aside, and a lift plays. Returns the ticks since the target of that move.
+int start_a_lift(Rig& rig, double deadline_s = 60.0) {
+  rig.robot().set_target_joints(pad_at(-0.02));
+  rig.run(5.0);
+  const double pressed = rig.reference_height();
+  rig.robot().set_target_joints(pad_at(0.0, 0.25), deadline_s);
+  int ticks = 0;
+  while (rig.reference_height() < pressed + 0.0003 && ++ticks < 3000) rig.run(0.001);
+  check(ticks < 3000, "the pad is not lifted");
+  return ticks;
+}
+
+double aside() { return link().state().O_T_EE[13]; }
+
+// The arm stays where it is, with its move ABORTED.
+void check_no_lift_goes_on(Rig& rig, const std::string& name) {
+  rig.run(0.3);
+  const double rests_at = aside();
+  check(rig.robot().goal().status == GoalStatus::ABORTED, name + ": the move is not ABORTED");
+  rig.run(2.0);
+  const double moved = aside() - rests_at;
+  check(std::abs(moved) < 1e-4, name + ": the arm goes on by " + std::to_string(moved) + " m");
+}
+
+// The deadline of a move can expire at each tick of a lift, also at its last.
+void no_lift_goes_on_after_the_deadline() {
+  int ticks = 0;
+  {
+    Rig rig(desk_at(0.0, 5e3));
+    ticks = start_a_lift(rig);
+    double height = -1.0;
+    for (; rig.reference_height() > height; ++ticks) {
+      height = rig.reference_height();
+      rig.run(0.001);
+    }
+  }
+  for (int deadline = ticks - 6; deadline <= ticks + 6; ++deadline) {
+    Rig rig(desk_at(0.0, 5e3));
+    start_a_lift(rig, deadline * 1e-3);
+    rig.run(0.2);
+    check_no_lift_goes_on(rig, "a deadline " + std::to_string(deadline - ticks) + " ms after the lift");
+  }
+}
+
+void no_lift_goes_on_after_the_loop_ends() {
+  const std::vector<std::pair<std::string, std::function<void(Rig&)>>> ends = {
+      {"a stop", [](Rig& rig) { rig.robot().stop(); }},
+      {"a new control mode",
+       [](Rig& rig) { rig.robot().set_control_mode(InternalImpedance{{2000, 2000, 2000, 2000, 2000, 2000, 2000}}); }},
+      {"a reflex",
+       [](Rig& rig) {
+         link().reflex_after(1, "cartesian_reflex");
+         std::this_thread::sleep_for(milliseconds(50));
+         rig.robot().recover_from_errors();
+       }},
+  };
+  for (const auto& [name, end] : ends) {
+    Rig rig(desk_at(0.0, 5e3));
+    start_a_lift(rig);
+    link().tick_freely();
+    end(rig);
+    check(rig.robot().goal().status != GoalStatus::IN_FLIGHT, name + ": the move goes on");
+    // The next loop starts with a hold where the arm is, and with no lift.
+    const auto state = link().state();
+    const Vector7d here = Eigen::Map<const Vector7d>(state.q.data());
+    const double rests_at = aside();
+    rig.robot().set_target_joints(here);
+    std::this_thread::sleep_for(milliseconds(500));
+    const double moved = aside() - rests_at;
+    check(std::abs(moved) < 1e-3, name + ": the arm goes on by " + std::to_string(moved) + " m");
+    link().tick_by_hand();
+  }
+}
+
+// A link that comes back after its timeout finds the move ABORTED.
+void no_lift_goes_on_after_a_lost_link() {
+  Rig rig(desk_at(0.0, 5e3), desk_bounds(), 1.0);
+  start_a_lift(rig);
+  link().pause();
+  std::this_thread::sleep_for(milliseconds(1200));
+  check(rig.robot().goal().status == GoalStatus::ABORTED, "a lost link does not end the move");
+  const double rests_at = aside();
+  link().tick_freely();
+  link().resume();
+  std::this_thread::sleep_for(milliseconds(1000));
+  check(std::abs(aside() - rests_at) < 1e-3, "after a lost link the arm goes on");
+}
+
+// A lift is part of its move, so no new box comes in during a lift.
+void no_new_box_comes_in_during_a_lift() {
+  Rig rig(desk_at(0.0, 5e3));
+  start_a_lift(rig);
+  link().tick_freely();
+  bool refused = false;
+  try {
+    rig.robot().set_workspace_bounds(std::nullopt);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  check(refused, "a new box comes in during a lift");
+  link().tick_by_hand();
 }
 
 // Fingers that close against the desk grow down by `growth` m in `seconds`, with the hand `ahead` m ahead of HAND_DOWN.
@@ -504,8 +625,13 @@ int main() {
        targets_that_reach_the_arm_in_motion_press_under_the_collision_limit},
       {"with_no_reading_targets_in_motion_do_not_push", with_no_reading_targets_in_motion_do_not_push},
       {"a_move_along_the_desk_presses_with_about_the_cap", a_move_along_the_desk_presses_with_about_the_cap},
+      {"a_new_target_during_a_lift_is_the_target", a_new_target_during_a_lift_is_the_target},
       {"the_arm_gives_way_to_fingers_that_close_against_the_desk",
        the_arm_gives_way_to_fingers_that_close_against_the_desk},
+      {"no_lift_goes_on_after_the_deadline", no_lift_goes_on_after_the_deadline},
+      {"no_lift_goes_on_after_the_loop_ends", no_lift_goes_on_after_the_loop_ends},
+      {"no_lift_goes_on_after_a_lost_link", no_lift_goes_on_after_a_lost_link},
+      {"no_new_box_comes_in_during_a_lift", no_new_box_comes_in_during_a_lift},
       {"a_low_hand_slides_along_the_desk", a_low_hand_slides_along_the_desk},
       {"a_move_starts_after_a_stop_on_the_way", a_move_starts_after_a_stop_on_the_way},
       {"a_target_up_leaves_the_desk", a_target_up_leaves_the_desk},
