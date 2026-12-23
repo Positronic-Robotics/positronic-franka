@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.23] - 2026-12-23
+
 ### Added
 - `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as
   `PoseIkAnswer(q, held_by)`. `held_by` names each side of the box, and `self` for the self pairs, that keeps the flange
@@ -35,7 +37,9 @@
 - `Robot(..., joint_limit_margin=...)` takes how far, in rad, inside its limits a joint target that slides along a side of
   the box keeps each joint. A caller that keeps its targets a margin inside the limits gives the same margin here:
   before, a slide could take a joint past it, up to the limit. A slide that starts past the margin goes no farther past
-  it. A target that meets no side goes on as commanded. 0, the default, lets a slide go to the limits, as before.
+  it. A target that meets no side goes on as commanded. 0, the default, lets a slide go to the limits, as before. The
+  press caps do not read the margin: a yield of the position loop and a slide at the cap of the torque loop can still
+  take a joint past it, up to the limit.
 
 ### Changed
 - **Behaviour.** `State.bindings` counts the targets that the box, or the arm itself, kept the arm short of, whichever
@@ -53,8 +57,8 @@
   not change. The loop puts no cap on the force along a side: a pad that meets an object in its slide pushes on it with
   the spring, as it does under the press cap. The cap reads each side alone: with a pad on a desk and against a wall
   at once, a simulation gives 15.9 N on the desk at a cap of 10 N, and 14.5 N before.
-- `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
-  `position_press_cap` that each arm shares.
+- The build pins shared-kinematics 0.1.13, which has `PressLimit`, the part of the limit of `position_press_cap` that
+  each arm shares.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
