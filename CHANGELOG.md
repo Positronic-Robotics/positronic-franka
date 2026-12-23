@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+- With the self-collision clip, the check of the self pairs in the torque loop skips a point when the last pose that it
+  read proves each pair above its clearance, and no longer computes the distances to the sides, which it did not use. It
+  finds the same passes as before, so the moves do not change. A tick of a slide at the press cap checks 16 points again.
+  In a simulation its median time falls from 0.27 ms to 0.06 ms, and to 0.09 ms with two links near their clearance.
+
+## [0.12.23] - 2026-12-23
+
 ### Added
 - `Robot.solve_pose(flange_pose_wxyz)` gives the answer of `inverse_kinematics_with_limits` as
   `PoseIkAnswer(q, held_by)`. `held_by` names each side of the box, and `self` for the self pairs, that keeps the flange
@@ -52,7 +60,8 @@
   counted only the clip and the brake. The IK keeps each part 1 cm above its floor at a side, so a pose past a side
   counted 0.
 - `inverse_kinematics_with_limits` solves with `shared_kinematics.ReachSolver`, on the kinematics that the robot
-  reports. The answers do not change by more than 1e-7 rad.
+  reports. From the same joints, an answer does not change by more than 1e-7 rad. In a stream, where each answer starts
+  from the last one, the answers change by less than 1e-5 rad.
 - The plan check of the position loop reads the mesh hull of a part only nearer than 2 cm to a side, or to the widest
   margin inside a side, and its capsule farther away. The capsule holds the hull, so the check finds the same passes as
   before. An `arm_model` with the finger hulls of a gripper then keeps each tick of the loop in its budget of 0.5 ms.
@@ -63,12 +72,8 @@
   a pad that meets an object in its slide pushes on it with the spring, as it does under the press cap. The cap reads
   each side alone: with a pad on a desk and against a wall at once, a simulation gives 15.9 N on the desk at a cap of 10
   N, and 14.5 N before.
-- With the self-collision clip, the check of the self pairs in the torque loop skips a point when the last pose that it
-  read proves each pair above its clearance, and no longer computes the distances to the sides, which it did not use. It
-  finds the same passes as before, so the moves do not change. A tick of a slide at the press cap checks 16 points again.
-  In a simulation its median time falls from 0.27 ms to 0.06 ms, and to 0.09 ms with two links near their clearance.
-- `shared_kinematics.ref` names a commit of shared-kinematics with `PressLimit`, the part of the limit of
-  `position_press_cap` that each arm shares.
+- The build pins shared-kinematics 0.1.13, which has `PressLimit`, the part of the limit of `position_press_cap` that
+  each arm shares.
 
 ### Fixed
 - `State.guard.deepest` measures a pad against the pad allowance of its side in both control loops. Before, the
