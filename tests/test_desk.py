@@ -2,10 +2,12 @@ import importlib.util
 import logging
 import pickle
 import sys
+from http.client import RemoteDisconnected
 from pathlib import Path
 
 import pytest
 import requests
+from urllib3.exceptions import ProtocolError
 
 # Loaded by path: the package's __init__ imports the compiled extension, which needs libfranka to build.
 _DESK_PY = Path(__file__).parents[1] / 'python' / 'positronic_franka' / 'desk.py'
@@ -181,6 +183,43 @@ class FakeDesk:
                 self.time_to_td2 = self.restart_to
                 self.recovery_joints = self.test_demands_recovery_of
         return status
+
+
+class RebootingDesk(FakeDesk):
+    """A control box in ``SafetyError`` that drops the connection of the reboot POST before it answers."""
+
+    OFFLINE_SEC = 40.0
+    ARMING_SEC = 20.0
+
+    def __init__(self, comes_back_in: str | None):
+        """``comes_back_in`` is the state the safety controller settles in after the reboot. With ``None`` the box stays
+        up."""
+        super().__init__(time_to_td2=TD2_PERIOD_SEC)
+        self.cookies = requests.cookies.RequestsCookieJar()
+        self.comes_back_in = comes_back_in
+        self.rebooted_at: float | None = None
+
+    def get(self, url: str, **kwargs) -> FakeResponse:
+        return self.request('GET', url, **kwargs)
+
+    def request(self, method: str, url: str, **kwargs) -> FakeResponse:
+        self.offline = self.rebooted_at is not None and self.clock.now < self.rebooted_at + self.OFFLINE_SEC
+        if not self.offline and url.endswith('/admin/api/login'):
+            return FakeResponse(text='session')
+        if not self.offline and url.endswith('/admin/api/reboot'):
+            if self.comes_back_in is not None:
+                self.rebooted_at = self.clock.now
+            raise requests.ConnectionError(ProtocolError('Connection aborted.', RemoteDisconnected('no response')))
+        return super().request(method, url, **kwargs)
+
+    def _status(self) -> dict:
+        if self.rebooted_at is None:
+            state = 'SafetyError'
+        elif self.clock.now < self.rebooted_at + self.OFFLINE_SEC + self.ARMING_SEC:
+            state = 'EstablishCommunication'
+        else:
+            state = self.comes_back_in
+        return super()._status() | {'safetyControllerStatus': state}
 
 
 @pytest.fixture(autouse=True)
@@ -426,3 +465,28 @@ def test_control_held_elsewhere_keeps_its_holder_across_a_process_boundary():
 
     assert copy.holder == 'safe'
     assert str(copy) == str(error)
+
+
+@pytest.mark.parametrize('comes_back_in', ['Work', 'SafetyError'])
+def test_reboot_waits_for_a_box_that_goes_down_before_it_answers_the_post(monkeypatch, comes_back_in):
+    box = RebootingDesk(comes_back_in)
+    monkeypatch.setattr(desk, 'time', box.clock)
+
+    with _desk_on(box) as client:
+        client.reboot(wait=True)
+
+    assert client.safety_status()['safetyControllerStatus'] == comes_back_in
+    assert box.clock.now < box.OFFLINE_SEC + box.ARMING_SEC + 10.0
+
+
+def test_reboot_raises_when_the_post_gets_no_answer_and_the_box_stays_up(monkeypatch):
+    box = RebootingDesk(comes_back_in=None)
+    monkeypatch.setattr(desk, 'time', box.clock)
+
+    with pytest.raises(TimeoutError, match='did not go down'):
+        _desk_on(box).reboot(wait=True)
+
+
+def test_reboot_without_wait_raises_when_the_post_gets_no_answer():
+    with pytest.raises(requests.ConnectionError, match='Connection aborted'):
+        _desk_on(RebootingDesk(comes_back_in='Work')).reboot()

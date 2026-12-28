@@ -278,9 +278,16 @@ class Desk:
         confirmed to have taken effect (with `wait`, once the box is observed to go offline), so a POST that never
         rebooted still tears the session down cleanly. The box is unreachable for ~40s afterwards; with `wait`, block
         until it has gone down and its safety controller has settled, raising `TimeoutError` if it never goes down or
-        never settles."""
+        never settles. The box can go down before it answers the POST: with `wait` the reboot goes on, and without it
+        the lost connection raises `ConnectionError`."""
         self._authenticate()
-        self._request('POST', '/admin/api/reboot')
+        try:
+            self._request('POST', '/admin/api/reboot')
+        except requests.exceptions.ConnectionError as exc:
+            # No answer does not say whether the box took the reboot. Only its downtime does.
+            if not wait:
+                raise
+            logger.warning('The reboot POST got no answer (%s); waiting for the control box to go down', exc)
         if wait:
             self._await_downtime()
         self._control_token = self._control_id = None

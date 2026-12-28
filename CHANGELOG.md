@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- `Desk.reboot(wait=True)` no longer raises `ConnectionError` when the control box goes down before it answers the
+  reboot POST. It waits for the box to go down and settle, as after an answer, and raises `TimeoutError` when the box
+  stays up.
+
 ## [0.12.24] - 2026-12-23
 
 ### Changed
